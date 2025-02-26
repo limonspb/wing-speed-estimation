@@ -10,33 +10,40 @@ import time
 from csv_reader import read_csv_as_dict
 from sim_basic import *
 from sim_advanced import *
+from sim_aerodynamics import *
 from headers import *
 from utils import *
 import settings
 import sys
+from lift_by_aoa_est import *
 
-
-def get_error(sim, data_dict, bbx_loop_range):
+def get_error(sim, data_dict, bbx_loop_range, use_aerodynamics = False):
     v = 0
     error = 0
     count = 0
-
     dt = data_dict['dt'] * bbx_loop_range.step
     pitches = data_dict[header_pitch]
     rolls = data_dict[header_roll]
     throttles = data_dict['Throttle']
     voltages = data_dict[header_voltage]
     gps_speeds = data_dict[header_gps_speed]
+    accel_z = data_dict[header_accel_z]
+    
+    v = gps_speeds[bbx_loop_range[0]]
 
     for i in bbx_loop_range:
-        v = v + sim.get_acceleration(v, rolls[i], pitches[i], throttles[i], voltages[i]) * dt
+        if use_aerodynamics == False:
+            accel = sim.get_acceleration(v, rolls[i], pitches[i], throttles[i], voltages[i])
+        else:
+            accel = sim.get_acceleration(v, accel_z[i], rolls[i], pitches[i], throttles[i], voltages[i])
+        v = v + accel * dt
         v = max(v, 0)
         d_error = (v - gps_speeds[i])**2
-        if not math.isnan(d_error):        
+        if not math.isnan(d_error):
             error = error + d_error
             count = count + 1
-    
     return error/count
+
 
 def get_error_sim_advanced(params, data_dict, bbx_loop_range):
     param_pitch_offset, param_thrust, param_prop_pitch, param_drag_coefficient = params
@@ -48,14 +55,19 @@ def get_error_sim_basic(params, data_dict, bbx_loop_range):
     sim = Sim_basic(param_pitch_offset, param_gravity, param_delay)
     return get_error(sim, data_dict, bbx_loop_range)
 
+def get_error_sim_aerodynamics(params, data_dict, bbx_loop_range):
+    prop_max_speed_gain, param_lift_zero, param_lift_slope, param_drag_parasitic, paramm_drag_induce = params
+    sim = Sim_aerodynamics(prop_max_speed_gain, param_lift_zero, param_lift_slope, param_drag_parasitic, paramm_drag_induce)
+    return get_error(sim, data_dict, bbx_loop_range, True)
+
 def get_optimal_params(get_error_with_data, bounds, sim_name):
     start_time = time.time()
     result = differential_evolution(get_error_with_data, bounds, workers=1,
         #popsize=150,
-        #mutation=(0.5, 1.5), 
-        #recombination=0.9, 
-        #tol=0.0001, 
-        #maxiter=3000, 
+        #mutation=(0.5, 1.5),
+        #recombination=0.9,
+        #tol=0.0001,
+        #maxiter=3000,
         #strategy='rand2bin'
         )
     seconds = time.time() - start_time
@@ -77,13 +89,23 @@ if __name__ == '__main__':
     data_dict = read_csv_as_dict(file_path)
 
     bbx_loop_range = calculate_bbx_loop_range(data_dict=data_dict)
+    
+    get_lift_by_aoa_line(data_dict=data_dict, bbx_loop_range = bbx_loop_range, use_gps_path = True)
+    get_lift_by_aoa_line(data_dict=data_dict, bbx_loop_range = bbx_loop_range, use_gps_path = False)
+    
+    if settings.calculate:
+        print("Running differential_evolution for AERODYNAMICS")
+        bounds = [range_prop_max_speed_gain, range_lift_zero, range_lift_slope, range_drag_parasitic, range_drag_induced]
+        get_error_with_data = partial(get_error_sim_aerodynamics, data_dict=data_dict, bbx_loop_range=bbx_loop_range)
+        optimal_params = get_optimal_params(get_error_with_data, bounds, "AERODYNAMICS")
+        settings.prop_max_speed_gain, settings.lift_zero,  settings.lift_slope, settings.drag_parasitic, settings.drag_induced = optimal_params    
 
     if settings.calculate:
         print("Running differential_evolution for ADVANCED")
         bounds = [range_pitch_offset, range_thrust, range_prop_pitch, range_drag_k]
         get_error_with_data = partial(get_error_sim_advanced, data_dict=data_dict, bbx_loop_range=bbx_loop_range)
         optimal_params = get_optimal_params(get_error_with_data, bounds, "ADVANCED")
-        settings.pitch_offset_advanced, settings.thrust, settings.prop_pitch, settings.drag_k = optimal_params
+        settings.pitch_offset_advanced, settings.thrust_advanced, settings.prop_pitch_advanced, settings.drag_k_advanced = optimal_params
 
     if settings.calculate:
         print("Running differential_evolution for BASIC")
@@ -94,30 +116,43 @@ if __name__ == '__main__':
 
     data_sim_basic = []
     data_sim_advanced = []
-    sim_advanced = Sim_advanced(in_pitch_offset=settings.pitch_offset_advanced, in_thrust=settings.thrust, in_prop_pitch=settings.prop_pitch, in_drag_k=settings.drag_k)
+    data_sim_aerodynamics = []
+    sim_advanced = Sim_advanced(in_pitch_offset=settings.pitch_offset_advanced, in_thrust=settings.thrust_advanced, in_prop_pitch=settings.prop_pitch_advanced, in_drag_k=settings.drag_k_advanced)
     sim_basic = Sim_basic(in_pitch_offset=settings.pitch_offset_basic, in_gravity=settings.tpa_gravity, in_delay=settings.tpa_delay)
-    v_basic = 0
-    v_advanced = 0
-    for i in range(data_dict["total_lines"]):
-        v_basic = v_basic + sim_basic.get_acceleration(v_basic, data_dict[header_roll][i], data_dict[header_pitch][i], data_dict['Throttle'][i], data_dict[header_voltage][i]) * data_dict['dt']
+    sim_aerodynamics = Sim_aerodynamics(settings.prop_max_speed_gain, settings.lift_zero, settings.lift_slope, settings.drag_parasitic, settings.drag_induced)
+    print(settings.prop_max_speed_gain, settings.lift_zero, settings.lift_slope, settings.drag_parasitic, settings.drag_induced)
+    
+    v0 = data_dict[header_gps_speed][bbx_loop_range[0]]
+    v_basic = v0
+    v_advanced = v0
+    v_aerodynamics = v0
+    dt = data_dict['dt'] * bbx_loop_range.step
+    for i in bbx_loop_range:
+        v_basic = v_basic + sim_basic.get_acceleration(v_basic, data_dict[header_roll][i], data_dict[header_pitch][i], data_dict['Throttle'][i], data_dict[header_voltage][i]) * dt
         v_basic = max(v_basic, 0)
         data_sim_basic.append(v_basic)
 
-        v_advanced = v_advanced + sim_advanced.get_acceleration(v_advanced, data_dict[header_roll][i], data_dict[header_pitch][i], data_dict['Throttle'][i], data_dict[header_voltage][i]) * data_dict['dt']
+        v_advanced = v_advanced + sim_advanced.get_acceleration(v_advanced, data_dict[header_roll][i], data_dict[header_pitch][i], data_dict['Throttle'][i], data_dict[header_voltage][i]) * dt
         v_advanced = max(v_advanced, 0)
         data_sim_advanced.append(v_advanced)
 
+        accel = sim_aerodynamics.get_acceleration(v_aerodynamics, data_dict[header_accel_z][i], data_dict[header_roll][i], data_dict[header_pitch][i], data_dict['Throttle'][i], data_dict[header_voltage][i])
+        v_aerodynamics = v_aerodynamics + accel * dt
+        v_aerodynamics = max(v_aerodynamics, 0)
+        data_sim_aerodynamics.append(v_aerodynamics)
+
     error_basic = get_error(sim_basic, data_dict, bbx_loop_range)
     error_advanced = get_error(sim_advanced, data_dict, bbx_loop_range)
+    error_aerodynamics = get_error(sim_aerodynamics, data_dict, bbx_loop_range, True)
 
 
-    data_time = data_dict[header_time]  # Time in seconds
-    data_gps_speed = data_dict[header_gps_speed] # GPS speed values
-    data_throttle = data_dict['Throttle']  # Throttle values
-    data_pitch_degrees = data_dict[header_pitch] * 180 / math.pi  # Pitch values
-
+    data_time = data_dict[header_time][bbx_loop_range]  # Time in seconds
+    data_gps_speed = data_dict[header_gps_speed][bbx_loop_range] # GPS speed values
+    data_throttle = data_dict['Throttle'][bbx_loop_range]  # Throttle values
+    data_pitch_degrees = data_dict[header_pitch][bbx_loop_range] * 180 / math.pi  # Pitch values
+     
     valid_gps_speeds = [val for val in data_gps_speed if not math.isnan(val)]
-    max_y_value = max(max(valid_gps_speeds), max(data_sim_basic), max(data_sim_advanced))
+    max_y_value = max(max(valid_gps_speeds), max(data_sim_basic), max(data_sim_advanced), max(data_sim_aerodynamics))
 
     # Create the figure
     fig, (ax_gps_speed, ax3) = plt.subplots(2, 1, figsize=(10, 8), sharex=True, gridspec_kw={'height_ratios': [7, 3]})
@@ -145,13 +180,20 @@ if __name__ == '__main__':
     ax_simulation2.set_ylabel('Advanced Simulation', color='b')
     ax_simulation2.tick_params(axis='y', labelcolor='b')
 
-    lines = [line_gps_speed, line_simulation1, line_simulation2]
+    ax_simulation3 = ax_gps_speed.twinx()
+    ax_simulation3.spines['right'].set_position(('outward', 80))
+    line_simulation3 = ax_simulation2.plot(data_time, data_sim_aerodynamics, label=f'Aerodynamics Simulation\n(err = {math.sqrt(error_aerodynamics / math.pi * 2):.2f})', color='c')[0]
+    ax_simulation3.set_ylabel('Aerodynamics Simulation', color='c')
+    ax_simulation3.tick_params(axis='y', labelcolor='c')
+
+    lines = [line_gps_speed, line_simulation1, line_simulation2, line_simulation3]
     labels = [line.get_label() for line in lines]
     ax_gps_speed.legend(lines, labels, loc='upper left')
 
     ax_gps_speed.set_ylim(0, max_y_value)
     ax_simulation1.set_ylim(0, max_y_value)
     ax_simulation2.set_ylim(0, max_y_value)
+    ax_simulation3.set_ylim(0, max_y_value)
 
     # Second plot (Throttle and Pitch over Time)
     ax3.plot(data_time, data_throttle, 'r', label='Throttle')  # Plot throttle in red
