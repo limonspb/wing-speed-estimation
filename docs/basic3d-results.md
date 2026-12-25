@@ -42,7 +42,11 @@ In FRD (forward, right, down): v = -velLeft, w = -velUp, f = g (accX, -accY, -ac
 w = alpha0 u - f_z / (k_lift V).
 
 - **Speed magnitude** is exactly `speed`; it can replace the BASIC speed in the TPA code.
-- **Low speed:** the references are divided by V_MIN and limited to half the speed, so a parked aircraft gives 0.
+- **Low speed:** the references are divided by V_MIN and limited to half the speed, so the crossflow is 0 while the
+  speed is 0.
+- **On the ground:** the estimate does not stay at 0. The accelerometer's 1 g reads as lift, the model takes that for
+  a glide and the speed settles near glide speed (11.6 m/s with this aircraft's settings, motor idling) until the
+  arming or launch reset. BASIC does the same with a positive pitch offset.
   Treat flow angles as invalid below about 5-8 m/s.
 - **Reset:** all three states to 0, where `pidResetTpaSpeed()` is called today.
 - `basic3d/firmware_reference.py` is this in float32 and Betaflight units; a test holds it to the study code within
@@ -279,6 +283,41 @@ Mean over the 6 degraded cases, RMSE (m/s, deg):
 | yak_normal | 3.24 | 2.44 | 1.36 | 0.72 | 0.88 | 1.59 | 0.41 | 0.90 |
 | yak_horizon | 2.88 | 2.15 | 1.22 | 0.80 | 0.83 | 1.37 | 0.65 | 0.45 |
 | yak_log_horizon | 2.97 | 2.20 | 1.18 | 1.02 | 0.53 | 1.57 | 0.70 | 0.61 |
+
+## Firmware port
+The estimator is in Betaflight as `tpa_speed_type = BASIC_3D`: branch `wing-airspeed-3d` of `limonspb/betaflight`, one
+commit on upstream master 56eab2f. It adds one setting, `tpa_speed_basic_lift`. Debug mode TPA logs the sideways and
+vertical flow in debug 6 and 7 (0.1 m/s, body axes, left and up positive); debug 4 is the speed as before.
+
+The wing SITL built from that code flew four simulated flights with the settings fitted from a blackbox log
+(gravity 58, delay 1232, pitch offset -94, lift 314).
+
+Firmware output against the Python reference replayed on the same blackbox log, RMS / max, m/s:
+
+| Flight | speed | left | up |
+|---|---|---|---|
+| mix clean | 0.030 / 0.076 | 0.024 / 0.104 | 0.029 / 0.098 |
+| slip clean | 0.030 / 0.076 | 0.025 / 0.102 | 0.029 / 0.078 |
+| tpa degraded | 0.030 / 0.075 | 0.029 / 0.058 | 0.029 / 0.086 |
+| hang clean | 0.031 / 0.128 | 0.021 / 0.085 | 0.028 / 0.106 |
+
+An RMS of 0.03 m/s is the 0.1 m/s rounding of the debug values.
+
+Firmware output against simulator truth, RMSE, m/s (airborne, without the first 3 s):
+
+| Flight | speed (bias) | left | up |
+|---|---|---|---|
+| mix clean | 2.18 (+0.01) | 0.37 | 0.61 |
+| slip clean | 2.23 (-0.05) | 0.69 | 0.53 |
+| tpa degraded | 2.87 (+0.23) | 0.39 | 0.75 |
+| hang clean | 2.61 (-1.10) | 0.69 | 0.92 |
+
+- **Existing types unchanged:** the stock settings (ADVANCED) flown on the new binary give a flight that is
+  bit-identical to the stock binary's in 54 of 55 step-log columns over 125,534 steps (the other is wall-clock time).
+- **Unit tests:** `test_pid_unittest` 25 of 25 pass, 3 of them new.
+- **Size on SPEEDYBEEF405WING:** text +768 bytes, bss +36 bytes, no warnings.
+- **Not tested:** real hardware, loop time on an MCU, the new MSP_WING field.
+- **PID profile version** goes from 13 to 14 because the stored profile grows: flashing resets stored PID profiles.
 
 ## Known failure cases
 - **Near hover** (hang, slowflight, slow): the crossflow limit and V_MIN dominate; speed RMSE 2.3-3.0 m/s at speeds that go
