@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import sys
@@ -7,10 +8,11 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from basic3d import fit, io, score  # noqa: E402
+from basic3d import calibrate, fit, io, score  # noqa: E402
 from basic3d.__main__ import main  # noqa: E402
 from basic3d.basic import replay_basic  # noqa: E402
 from basic3d.estimator import Estimator, flow, replay  # noqa: E402
+from basic3d.firmware_reference import Airspeed3d  # noqa: E402
 from basic3d.params import G, Params  # noqa: E402
 
 DT = 0.002
@@ -29,7 +31,7 @@ def basic_equilibrium(p, theta=0.0):
     return math.sqrt((math.sin(-theta) * G + p.twr * G) / p.drag_mass_ratio)
 
 
-@pytest.mark.parametrize("variant", ["V0", "V1", "V2", "V3"])
+@pytest.mark.parametrize("variant", ["D0M0", "D1M0", "D1M1", "D1M2", "D2M1", "V1"])
 def test_rest_stays_at_rest(variant):
     for phi, theta in ((0, 0), (0.2, 0.1)):
         g = io.gravity_body(np.float64(phi), np.float64(-theta))
@@ -91,34 +93,50 @@ def test_momentum_is_kept_through_rotation():
     end = replay(m, INERTIAL, vel0=(speed, 0, 0))[0][-1]
     assert np.allclose(end, [0, -speed, 0], atol=0.3)
     # the corrected filter keeps most of it, the scalar cannot have it at all
-    v2 = replay(m, Params(variant="V2").with_tau(2.0), vel0=(speed, 0, 0))[0][-1]
-    v0 = replay(m, Params(variant="V0"))[0][-1]
+    v2 = replay(m, Params(variant="V2", tau_x=2.0, tau_y=2.0, tau_z=2.0), vel0=(speed, 0, 0))[0][-1]
+    v0 = replay(m, Params(variant="D0M0"))[0][-1]
     assert v2[1] < -0.7 * speed and v0[1] == 0
 
 
-def test_v3_finds_steady_angle_of_attack():
-    p = Params(variant="V3", k_lift=0.3)
-    speed = basic_equilibrium(p)
-    m = imu(20000, (0, 0, -G), throttle=1.0)
-    vel = replay(m, p, vel0=(speed, 0, 0))[0][-1]
-    assert vel[2] == pytest.approx(G / (0.3 * np.linalg.norm(vel)), rel=0.02)
+def test_level_flight_angle_of_attack_and_speed():
+    p = Params(k_lift=0.35, alpha0=-9.0)
+    m = imu(20000, (0, 0, -G), throttle=0.8)
+    vel = replay(m, p)[0][-1]
+    speed = np.linalg.norm(vel)
+    # attitude level: gravity along the path is what the angle of attack gives, thrust balances the rest
+    want = math.sqrt((0.64 * p.twr * G + G * vel[2] / speed) / p.drag_mass_ratio)
+    assert speed == pytest.approx(want, rel=1e-3) and vel[1] == 0
+    assert vel[2] == pytest.approx(math.radians(-9) * vel[0] + G / (0.35 * speed), abs=1e-3)
 
 
-@pytest.mark.parametrize("variant", ["V2", "V3"])
+@pytest.mark.parametrize("variant", ["D1M0", "D1M1"])
 def test_low_speed_and_reverse_flow_stay_bounded(variant):
-    p = Params(variant=variant)
     rng = np.random.default_rng(0)
     m = imu(30000, -io.gravity_body(np.float64(0), np.float64(0)), theta=0.05)
     m.f += rng.normal(0, 5, m.f.shape)
     m.omega += rng.normal(0, 3, m.omega.shape)
-    vel = replay(m, p, vel0=(-15, 3, -4))[0]
+    vel = replay(m, Params(variant=variant), vel0=(-15, 3, -4))[0]
     assert np.isfinite(vel).all() and np.abs(vel).max() < 40 and np.linalg.norm(vel[-1]) < 8
-    assert flow(np.zeros(3))[3] == False  # noqa: E712
+    assert not flow(np.zeros(3))[3]
+
+
+def test_firmware_reference_is_the_same_filter():
+    rng = np.random.default_rng(2)
+    n = 6000
+    acc = np.column_stack([rng.normal(0, 0.1, n), 0.3 * np.sin(np.arange(n) / 90), 1 + 2 * np.sin(np.arange(n) / 200)])
+    roll, pitch = np.rint(600 * np.sin(np.arange(n) / 500)), np.rint(400 * np.sin(np.arange(n) / 310))
+    throttle = np.where(np.arange(n) // 1500 % 2, 0.2, 0.9)
+    p = Params(gravity=0.6, delay=1.2, k_lift=0.35, alpha0=-9.4).rounded()
+    m = io.make_imu(np.arange(n) * DT, acc * G, acc * 0, np.radians(roll / 10), np.radians(pitch / 10), throttle)
+    e = Airspeed3d(p.to_cli())
+    got = np.array([e.update(acc[i], roll[i], pitch[i], throttle[i], m.dt[i]) for i in range(n)], float)
+    want = replay(m, p)[0] * [1, -1, -1]
+    assert want[:, 0].max() > 15 and np.abs(got - want).max() < 2e-3
 
 
 def test_stream_equals_replay():
     m = imu(300, (1, 0.5, -G), (0.3, 0.2, 0.1), throttle=0.5)
-    p = Params(variant="V3")
+    p = Params(variant="D1M1")
     e = Estimator(p)
     for i in range(300):
         e.update(m.f[i], m.omega[i], m.g_b[i], m.throttle[i], m.roll[i], m.pitch[i], m.dt[i])
@@ -140,12 +158,13 @@ def test_basic_equals_legacy_model():
 
 
 def test_parameter_round_trip():
-    p = Params(gravity=0.673, delay=1.3894, pitch_offset=-6.24, k_lift=0.3127, k_side=0.0404, alpha0=-1.5,
-               tau_x=1.0, tau_y=0.5, tau_z=2.0, variant="V3")
+    p = Params(gravity=0.673, delay=1.3894, pitch_offset=-6.24, k_lift=0.3127, alpha0=-9.43)
     r = p.rounded()
     assert r.rounded() == r and r.to_cli() == p.to_cli() and Params.from_json(r.to_json()) == r
+    assert Params.from_cli(r.to_cli()) == r and r.side == pytest.approx(0.0313)
     assert p.to_cli()["tpa_speed_basic_gravity"] == 67 and p.to_cli()["tpa_speed_pitch_offset"] == -62
     assert "# set tpa_speed_3d_lift = 313" in p.cli_text() and "\nset tpa_speed_basic_delay = 1389" in p.cli_text()
+    assert "pitch_offset" not in p.cli_text()       # D1M1 does not use it
 
 
 COLUMNS = (["loopIteration", "time"] + [f"gyroADC[{i}]" for i in range(3)] + [f"accSmooth[{i}]" for i in range(3)]
@@ -178,7 +197,7 @@ def test_labels_cannot_reach_the_estimator(tmp_path):
     a = io.load_log(write_csv(tmp_path / "a.csv"))
     b = io.load_log(write_csv(tmp_path / "b.csv", gps=False))
     assert len(a.gps.t) > 300 and len(b.gps.t) == 0 and not score.gps_mask(b).any()
-    for variant in ("V2", "V3"):
+    for variant in ("D1M1", "D2M1"):
         assert np.array_equal(replay(a.imu, Params(variant=variant))[0], replay(b.imu, Params(variant=variant))[0])
 
 
@@ -197,26 +216,88 @@ def test_gap_and_second_flight(tmp_path):
     assert np.array_equal(again.imu.f, log.imu.f)
 
 
-def test_fit_recovers_basic_and_cli_runs(tmp_path):
-    path = write_csv(tmp_path / "a.csv")
+def write_flight(path, seconds=70, wind=(0.0, 0.0), velned=True):
+    """A flight that obeys the model: k_lift 0.35, k_side 0.035, alpha0 -9 deg, accelerometer bias, GPS vector."""
+    dt = 0.005
+    n = int(seconds / dt)
+    t = np.arange(n) * dt
+    phi = np.radians(45) * np.sin(t / 3.1)
+    theta = np.radians(4 + 16 * np.sin(t / 2.3))
+    dpsi = 0.35 * np.sin(t / 4.7)
+    psi = np.cumsum(dpsi) * dt
+    dphi, dth = np.gradient(phi, dt), np.gradient(theta, dt)
+    omega = np.column_stack([dphi - dpsi * np.sin(theta), dth * np.cos(phi) + dpsi * np.sin(phi) * np.cos(theta),
+                             -dth * np.sin(phi) + dpsi * np.cos(phi) * np.cos(theta)])
+    throttle = np.where(t % 20 < 10, 0.9, 0.5)
+    g_b = io.gravity_body(phi, -theta)
+    vel, f, v = np.zeros((n, 3)), np.zeros((n, 3)), np.array([20.0, 0, -2.0])
+    for i in range(n):
+        s = np.linalg.norm(v)
+        f[i] = (throttle[i] ** 2 * 25 - 0.012 * s * v[0], -0.035 * s * v[1],
+                -0.35 * s * (v[2] - math.radians(-9) * v[0]))
+        v = v + (f[i] + g_b[i] - np.cross(omega[i], v)) * dt
+        vel[i] = v
+    from scipy.spatial.transform import Rotation
+    ned = Rotation.from_euler("ZYX", np.column_stack([psi, theta, phi])).apply(vel) + [*wind, 0]
+    held = np.arange(n) // 20 * 20
+    ax = io.AxisMap()
+    names = COLUMNS + ([f"GPS_velned[{i}]" for i in range(3)] if velned else [])
+    log = np.zeros((n, len(names)))
+    log[:, 0], log[:, 1] = np.arange(n), 5e6 + t * 1e6
+    log[:, 2:5] = np.degrees(omega) * ax.gyro
+    log[:, 5:8] = (f + [0.2, -0.15, 0.2]) * ax.acc / G * 2048
+    log[:, 9], log[:, 10], log[:, 11] = np.degrees(phi) * 10, -np.degrees(theta) * 10, throttle * 1000
+    log[:, 13], log[:, 14] = 15, np.linalg.norm(ned[held], axis=1) * 100
+    if velned:
+        log[:, 15:18] = ned[held] * 100
+    with open(path, "w") as out:
+        out.write('"Field I name","loopIteration,time"\n"acc_1G",2048\n' + ",".join(f'"{c}"' for c in names) + "\n")
+        np.savetxt(out, log, fmt="%.3f", delimiter=",")
+    return str(path), t, vel
+
+
+def test_calibration_recovers_flow_constants_without_compass(tmp_path):
+    path, t, vel = write_flight(tmp_path / "a.csv", wind=(1.5, -1.0))
     log = io.load_log(path)
-    runs = [fit.fit([log], Params(), fit.BASIC_FIELDS, scalar=True) for _ in range(2)]
-    p = runs[0].params
-    assert p == runs[1].params
-    assert (p.gravity, p.delay) == pytest.approx((0.7, 1.1), rel=0.03) and p.pitch_offset == pytest.approx(4, abs=0.5)
+    nuisance = calibrate.find_nuisance(log)
+    assert nuisance.acc_bias == pytest.approx((0.2, -0.15, 0.2), abs=0.05)
+    track = calibrate.body_velocity(log, nuisance)
+    c = calibrate.calibrate([log], [nuisance])
+    assert c["wind_ne"][0] == pytest.approx((1.5, -1.0), abs=0.3)
+    assert c["k_lift"] == pytest.approx(0.35, rel=0.08) and c["alpha0"] == pytest.approx(-9, abs=0.4)
+    assert c["k_side"] == pytest.approx(0.035, rel=0.08)
+    air = track.uvw - track.ned_to_body[:, :, :2] @ np.array(c["wind_ne"][0])
+    truth = np.column_stack([np.interp(track.t, t, vel[:, i]) for i in range(3)])
+    assert np.sqrt(np.mean((air - truth)[:, 1:] ** 2)) < 0.4
+
+
+def test_fit_basic_recovers_settings(tmp_path):
+    log = io.load_log(write_csv(tmp_path / "a.csv"))
+    runs = [fit.fit_basic([log]).params for _ in range(2)]
+    assert runs[0] == runs[1]
+    assert (runs[0].gravity, runs[0].delay) == pytest.approx((0.7, 1.1), rel=0.03)
+    assert runs[0].pitch_offset == pytest.approx(4, abs=0.5)
+
+
+def test_commands_end_to_end(tmp_path):
+    path, t, vel = write_flight(tmp_path / "a.csv")
+    old, _, _ = write_flight(tmp_path / "old.csv", seconds=20, velned=False)
     run = lambda *a: main(["--cache", str(tmp_path / "c"), *map(str, a)])
     run("inspect", path)
+    with pytest.raises(SystemExit, match="GPS_velned"):
+        run("fit", "--train", old, "--calm-day", "--out", tmp_path / "x", "--no-plot")
+    run("fit-basic", "--train", old, "--calm-day", "--out", tmp_path / "x", "--no-plot")
     run("fit", "--train", path, "--calm-day", "--out", tmp_path / "f", "--no-plot")
-    t = np.arange(0, 40, 0.01)
-    np.savez(tmp_path / "labels.npz", t=t + 100.0, uvw=np.column_stack([t * 0 + 20, t * 0, t * 0 + 1]))
-    run("replay", "--params", tmp_path / "f/params.json", "--input", path, "--out", tmp_path / "r", "--labels",
-        tmp_path / "labels.npz", "--label-offset", 95.0)
-    run("score", "--prediction", tmp_path / "r/prediction.csv", "--labels", tmp_path / "labels.npz",
-        "--label-offset", 95.0, "--input", path, "--out", tmp_path / "s")
-    import json
+    np.savez(tmp_path / "labels.npz", t=t + 105.0, uvw=vel)
+    manifest = dict(time_map=dict(offset_s=100.0), airborne_window=dict(t_sim_start=105.0, t_sim_end=174.0))
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    truth = ("--labels", tmp_path / "labels.npz", "--manifest", tmp_path / "manifest.json")
+    run("replay", "--params", tmp_path / "f/params.json", "--input", path, "--out", tmp_path / "r", *truth)
+    run("score", "--prediction", tmp_path / "r/prediction.csv", "--input", path, "--out", tmp_path / "s", *truth)
     a, b = (json.load(open(tmp_path / d / "scores.json")) for d in "rs")
-    assert a["V2 vector vs truth"]["n"] > 7000
-    assert a["V2 vector vs truth"]["rmse"] == pytest.approx(b["vector vs truth"]["rmse"], abs=1e-3)
+    assert a["3D vector vs truth"]["rmse"] == pytest.approx(b["vector vs truth"]["rmse"], abs=1e-3)
+    assert a["3D w vs truth"]["rmse"] < 0.7 and a["3D v vs truth"]["rmse"] < 1.0
+    assert a["3D vector vs truth"]["rmse"] < 0.6 * a["[BASIC,0,0] vector vs truth"]["rmse"]
 
 
 def test_vector_score_signs():

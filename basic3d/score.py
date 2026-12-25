@@ -1,10 +1,12 @@
 """Metrics. The only online-independent consumer of GPS and simulator truth besides fit.py."""
 import numpy as np
 
-from .estimator import V_VALID, flow
+from .estimator import flow
 
 FLYING_SPEED = 5.0      # m/s of GPS speed, first and last crossing bound the scored part of a log
 MIN_SATS = 6
+LAUNCH = 3.0            # s after a simulated throw that are not scored
+V_ANGLES = 8.0          # m/s, flow angles are scored above this
 GAP_SETTLE = 1.0        # s after a logging gap that are not scored
 
 
@@ -40,12 +42,17 @@ def score_gps(log, speed, lag=0.0, mask=None):
     return stats((at_gps(log.imu.t, speed, log.gps, lag) - log.gps.speed)[mask])
 
 
+def in_window(t, window):
+    """Airborne part, without the first seconds: the model starts at 0 m/s, a hand launch does not."""
+    return np.ones(len(t), bool) if window is None else (t > window[0] + LAUNCH) & (t < window[1])
+
+
 def wrap(a):
     return (a + np.pi) % (2 * np.pi) - np.pi
 
 
 def score_vector(t, vel, truth, valid=None):
-    """vel against labels (io.Labels). Every sample where truth exists; angles only above V_VALID."""
+    """vel against labels (io.Labels). Every sample where truth exists; angles only above V_ANGLES."""
     true = truth.at(t)
     ok = np.isfinite(true).all(1)
     if valid is not None:
@@ -55,11 +62,11 @@ def score_vector(t, vel, truth, valid=None):
     out = {name: stats(err[:, i]) for i, name in enumerate(("u", "v", "w"))}
     out["vector"] = stats(np.linalg.norm(err, axis=1))
     s, a, b, _ = flow(vel)
-    ts, ta, tb, good = flow(true)
+    ts, ta, tb, _ = flow(true)
     out["speed"] = stats(s - ts)
-    good = good & (s >= V_VALID)
-    out["alpha_deg"] = stats(np.rad2deg(wrap(a - ta))[good & (np.hypot(true[:, 0], true[:, 2]) >= V_VALID)])
-    out["beta_deg"] = stats(np.rad2deg(wrap(b - tb))[good])
+    good = ts > V_ANGLES
+    out["alpha_deg"] = stats(np.rad2deg(wrap(a - ta))[good])
+    out["beta_deg"] = stats(np.rad2deg(b - tb)[good])
     return out
 
 

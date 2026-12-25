@@ -4,37 +4,42 @@ import math
 from dataclasses import asdict, dataclass, fields, replace
 
 G = 9.80665
-VARIANTS = {"V0": 0, "V1": 1, "V2": 2, "V3": 3}
+# (direction, magnitude). Direction: 0 none, 1 accelerometer flow angles, 2 inertial pulled to those,
+# 3 inertial pulled to zero, 4 pure inertial. Magnitude: 0 BASIC, 1 BASIC with gravity along the estimated
+# motion, 2 the same blended with inertial acceleration.
+VARIANTS = {"D0M0": (0, 0), "D1M0": (1, 0), "D1M1": (1, 1), "D1M2": (1, 2), "D2M0": (2, 0), "D2M1": (2, 1),
+            "V1": (4, 0), "V2": (3, 0)}
 
-# field: (CLI name, CLI units per SI/unit, min, max, True if the setting does not exist in Betaflight yet)
+# field: (CLI name, CLI units per unit, min, max, True if the setting does not exist in Betaflight yet)
 CLI = {
     "gravity": ("tpa_speed_basic_gravity", 100, 1, 65535, False),
     "delay": ("tpa_speed_basic_delay", 1000, 1, 65535, False),
     "pitch_offset": ("tpa_speed_pitch_offset", 10, -32768, 32767, False),
     "k_lift": ("tpa_speed_3d_lift", 1000, 1, 65535, True),
-    "k_side": ("tpa_speed_3d_side", 1000, 1, 65535, True),
-    "alpha0": ("tpa_speed_3d_aoa_offset", 10, -450, 450, True),
-    "tau_x": ("tpa_speed_3d_tau_forward", 1000, 1, 65535, True),
-    "tau_y": ("tpa_speed_3d_tau_side", 1000, 1, 65535, True),
-    "tau_z": ("tpa_speed_3d_tau_normal", 1000, 1, 65535, True),
+    "alpha0": ("tpa_speed_3d_zero_lift_aoa", 10, -450, 450, True),
 }
+SIDE_RATIO = 10.0   # k_lift / k_side, shared by all aircraft
 
 
 @dataclass(frozen=True)
 class Params:
-    # per aircraft, the existing three BASIC settings
+    # per aircraft, the existing BASIC settings
     gravity: float = 0.5        # sqrt(1 / thrust-to-weight)
     delay: float = 1.0          # s
-    pitch_offset: float = 0.0   # deg
-    # per aircraft, new, variant V3 only
+    pitch_offset: float = 0.0   # deg, magnitude M0 only
+    # per aircraft, new
     k_lift: float = 0.4         # 1/m, CL_alpha * rho * S / (2 m)
-    k_side: float = 0.05        # 1/m, side force equivalent
-    alpha0: float = 0.0         # deg, body incidence of zero lift, optional
-    # intended as shared constants
-    tau_x: float = 2.0          # s
-    tau_y: float = 2.0
-    tau_z: float = 2.0
-    variant: str = "V2"
+    alpha0: float = 0.0         # deg, body angle of attack at which the wing makes no lift
+    # shared constants
+    k_side: float | None = None # 1/m, the same for side force; None is k_lift / SIDE_RATIO
+    tau_x: float = 1.0          # s, inertial forward blend, studied variants only
+    tau_y: float = 0.1          # s
+    tau_z: float = 0.1
+    variant: str = "D1M1"
+
+    @property
+    def side(self):
+        return self.k_lift / SIDE_RATIO if self.k_side is None else self.k_side
 
     @property
     def twr(self):
@@ -53,29 +58,30 @@ class Params:
                 for f, (name, scale, lo, hi, _) in CLI.items()}
 
     @classmethod
-    def from_cli(cls, values, variant="V2"):
-        return cls(variant=variant, **{f: values[name] / scale
+    def from_cli(cls, values, variant="D1M1", **shared):
+        return cls(variant=variant, **shared, **{f: values[name] / scale
                                        for f, (name, scale, *_) in CLI.items() if name in values})
 
     def rounded(self):
         """The values the flight controller would really use after copying the CLI text."""
-        return Params.from_cli(self.to_cli(), self.variant)
+        return replace(self, **{f: getattr(Params.from_cli(self.to_cli()), f) for f in CLI})
 
     def used_fields(self):
-        used = ["gravity", "delay", "pitch_offset"]
-        if self.variant in ("V2", "V3"):
-            used += ["tau_x", "tau_y", "tau_z"]
-        if self.variant == "V3":
-            used += ["k_lift", "k_side", "alpha0"]
+        direction, magnitude = VARIANTS[self.variant]
+        used = ["gravity", "delay"]
+        if magnitude == 0:
+            used += ["pitch_offset"]
+        if direction in (1, 2):
+            used += ["k_lift", "alpha0"]
         return used
 
     def cli_text(self):
         values, used = self.to_cli(), self.used_fields()
         old = [f"set {CLI[f][0]} = {values[CLI[f][0]]}" for f in used if not CLI[f][4]]
         new = [f"# set {CLI[f][0]} = {values[CLI[f][0]]}" for f in used if CLI[f][4]]
-        text = ["# existing Betaflight settings", "set tpa_speed_type = BASIC", *old]
+        text = ["# existing Betaflight settings"] + (["set tpa_speed_type = BASIC"] if not new else []) + old
         if new:
-            text += ["", f"# PROPOSED names for BASIC 3D ({self.variant}), not in any firmware yet", *new]
+            text += ["", "# PROPOSED new settings, not in any firmware yet", *new]
         return "\n".join(text) + "\n"
 
     def to_json(self):
@@ -87,6 +93,7 @@ class Params:
 
 
 def load_params(path):
+    """(3D params, BASIC params) of a fit's params.json."""
     with open(path) as f:
         d = json.load(f)
-    return Params.from_json(d.get("params", d))
+    return Params.from_json(d["params"]), Params.from_json(d["basic"])

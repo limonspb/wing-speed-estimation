@@ -6,6 +6,7 @@ so the estimator cannot see them.
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -16,7 +17,7 @@ IMU_COLUMNS = ["time", "gyroADC[0]", "gyroADC[1]", "gyroADC[2]",
                "accSmooth[0]", "accSmooth[1]", "accSmooth[2]", "debug[1]", "debug[2]", "debug[3]"]
 OPTIONAL_COLUMNS = ["loopIteration", "debug[4]", "vbatLatest", "imuQuaternion[0]", "imuQuaternion[1]",
                     "imuQuaternion[2]", "GPS_numSat", "GPS_coord[0]", "GPS_coord[1]", "GPS_altitude",
-                    "GPS_speed", "GPS_ground_course"]
+                    "GPS_speed", "GPS_ground_course", "GPS_velned[0]", "GPS_velned[1]", "GPS_velned[2]"]
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class Gps:
     speed: np.ndarray       # m/s
     num_sat: np.ndarray
     altitude: np.ndarray
+    velned: np.ndarray      # (n, 3) m/s north east down, NaN when the firmware did not log it
 
 
 @dataclass
@@ -75,14 +77,7 @@ def _parse(path, wanted):
     names = usecols = None
     with open(path, "rb") as f:
         blob = f.read()
-    marks, pos = [], 0
-    while True:
-        i = blob.find(b"loopIteration", pos)
-        if i < 0:
-            break
-        line_start = blob.rfind(b"\n", 0, i) + 1
-        marks.append((line_start, blob.find(b"\n", i) + 1))
-        pos = i + 1
+    marks = [(m.start(), blob.find(b"\n", m.end()) + 1) for m in re.finditer(rb'^"?loopIteration', blob, re.M)]
     if not marks:
         raise ValueError(f"{path}: no 'loopIteration' column row, not a decoded blackbox CSV")
     for line in blob[:marks[0][0]].decode("utf-8", "replace").splitlines():
@@ -115,7 +110,7 @@ def _load_columns(path, cache_dir):
     cache = None
     if cache_dir:
         st = os.stat(path)
-        key = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{wanted}|1"
+        key = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{wanted}|2"
         cache = os.path.join(cache_dir, hashlib.sha1(key.encode()).hexdigest()[:16] + ".npz")
         if os.path.exists(cache):
             z = np.load(cache)
@@ -169,7 +164,9 @@ def load_log(path, axes=AxisMap(), cache_dir=None, max_dt=MAX_DT):
     missing = [k for k in IMU_COLUMNS if k not in c]
     if missing:
         raise ValueError(f"{path}: missing columns {missing}")
-    acc_1g = float(headers.get("acc_1G", 2048))
+    if "acc_1G" not in headers:
+        raise ValueError(f"{path}: no acc_1G header, the accelerometer scale is unknown")
+    acc_1g = float(headers["acc_1G"])
     reset = np.zeros(len(c["time"]), bool)
     reset[starts] = True
     t = (c["time"] - c["time"][0]) * 1e-6
@@ -183,7 +180,8 @@ def load_log(path, axes=AxisMap(), cache_dir=None, max_dt=MAX_DT):
     nan = np.full(len(i), np.nan)
     gps = Gps(index=i, t=t[i], speed=c["GPS_speed"][i] / 100 if len(i) else nan,
               num_sat=c["GPS_numSat"][i] if "GPS_numSat" in c else nan,
-              altitude=c["GPS_altitude"][i] if "GPS_altitude" in c else nan)
+              altitude=c["GPS_altitude"][i] if "GPS_altitude" in c else nan,
+              velned=np.stack([c[f"GPS_velned[{k}]"][i] / 100 if "GPS_velned[0]" in c else nan for k in range(3)], 1))
     return Log(path=path, headers=headers, imu=imu, gps=gps, raw=c, gaps=gaps, t0_us=float(c["time"][0]))
 
 
@@ -199,13 +197,18 @@ class Labels:
 
 
 def load_labels(path, offset=None, manifest=None, t0_us=0.0):
-    """labels.npz holds t [s, sim clock] and uvw [m/s, FRD].
+    """(Labels, scoring window or None) with time as Imu.t of the log that starts at t0_us.
 
-    sim_time = blackbox_time + offset, where blackbox_time is the CSV `time` column in seconds. The offset
-    comes from --label-offset, or from `blackbox_to_sim_offset_s` in the manifest, or is 0.
+    labels.npz holds t [s, sim clock] and uvw [m/s, FRD]; sim time = blackbox time + offset. A manifest gives the
+    offset (time_map.offset_s) and the airborne window.
     """
-    z = np.load(path)
-    if offset is None and manifest:
+    window = None
+    if manifest:
         with open(manifest) as f:
-            offset = json.load(f)["blackbox_to_sim_offset_s"]
-    return Labels(t=np.asarray(z["t"], float) - float(offset or 0.0) - t0_us * 1e-6, uvw=np.asarray(z["uvw"], float))
+            m = json.load(f)
+        offset = m["time_map"]["offset_s"] if offset is None else offset
+        window = m["airborne_window"]["t_sim_start"], m["airborne_window"]["t_sim_end"]
+    shift = float(offset or 0.0) + t0_us * 1e-6
+    z = np.load(path)
+    labels = Labels(t=np.asarray(z["t"], float) - shift, uvw=np.asarray(z["uvw"], float))
+    return labels, None if window is None else (window[0] - shift, window[1] - shift)

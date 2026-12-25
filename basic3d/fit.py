@@ -1,23 +1,24 @@
-"""Offline calibration against scalar GPS speed only, the pilot-equivalent path."""
+"""Offline fit of the speed model against scalar airspeed (GPS speed of a calm day)."""
 from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.optimize import differential_evolution, minimize
-from scipy.signal import lfilter
 
 from .basic import replay_basic
+from .calibrate import calibrate, with_airspeed
 from .estimator import replay
 from .io import Imu
+from .params import Params
 from .score import at_gps, gps_mask
 
 SEED = 1
+MAX_CALM_WIND = 2.0         # m/s
 HUBER = 2.0                 # m/s
 FIT_DT = 0.01               # s, decimated clock of the global search
-LAG_BOUNDS = (0.0, 1.0)     # s, GPS latency of one recording, never exported
+LAG_BOUNDS = (-0.05, 1.0)     # s, GPS latency of one recording, never exported
 BOUNDS = {
     "gravity": (0.1, 3.0), "delay": (0.1, 10.0), "pitch_offset": (-10.0, 10.0),
-    "k_lift": (0.05, 3.0), "k_side": (0.005, 1.0), "alpha0": (-10.0, 10.0),
-    "tau_x": (0.2, 10.0), "tau_y": (0.2, 10.0), "tau_z": (0.2, 10.0), "tau": (0.2, 10.0),
+    "k_lift": (0.05, 3.0), "alpha0": (-20.0, 20.0),
 }
 BASIC_FIELDS = ("gravity", "delay", "pitch_offset")
 
@@ -50,13 +51,7 @@ def huber(err, delta=HUBER):
 
 
 def _set(p, names, x):
-    kw = {}
-    for name, value in zip(names, x):
-        if name == "tau":
-            kw.update(tau_x=value, tau_y=value, tau_z=value)
-        else:
-            kw[name] = value
-    return replace(p, **kw)
+    return replace(p, **{k: float(v) for k, v in zip(names, x)})
 
 
 def fit(logs, start, names, lags=None, scalar=False, search=True, seed=SEED):
@@ -91,7 +86,7 @@ def fit(logs, start, names, lags=None, scalar=False, search=True, seed=SEED):
                                     maxiter=150, polish=False)
         x, evaluations = de.x, de.nfev
     else:
-        first = [getattr(start, "tau_z" if k == "tau" else k) for k in names]
+        first = [getattr(start, k) for k in names]
         x = np.clip(np.array(first + ([0.2] * len(logs) if lags is None else [])), lo, hi)
     full = [log.imu for log in logs]
     side = 0.03 * (hi - lo)
@@ -104,31 +99,29 @@ def fit(logs, start, names, lags=None, scalar=False, search=True, seed=SEED):
                      loss=float(nm.fun), evaluations=evaluations + nm.nfev, at_bound=edge)
 
 
-def calibrate_flow(log, lag=0.0, tau=0.5, dt=0.02):
-    """k_lift and k_side without any direction label, from IMU self-consistency.
+def fit_basic(logs, lags=None, seed=SEED):
+    """The existing 1D settings, against GPS speed."""
+    return fit(logs, Params(variant="D0M0"), BASIC_FIELDS, lags=lags, scalar=True, seed=seed)
 
-    Short-term velocity changes normal to the path can be had twice: integrated from the IMU
-    (f + g - omega x v, with GPS speed for v), and from the V3 flow-angle relation -f / (k V). After the same
-    high-pass (time constant tau) the ratio of the two is k. Both sides are noisy, so the two regression
-    directions bracket k; the geometric mean is returned with the bracket and the correlation.
-    """
-    d, mask = decimate(log.imu, dt), gps_mask(log)
-    if mask.sum() < 20:
-        return {}
-    gps_t, gps_v = log.gps.t[mask], log.gps.speed[mask]
-    speed = np.maximum(np.interp(d.t + lag, gps_t, gps_v), 3.0)
-    use = (d.t > gps_t[0] + 6 * tau) & (d.t < gps_t[-1] - 1.0) & (speed > 8.0)
-    for t, length in log.gaps:
-        use &= ~((d.t > t - dt) & (d.t < t + abs(length) + 6 * tau))
-    h = float(np.median(d.dt))
-    a = np.exp(-h / tau)
-    out = {}
-    for name, axis, turn in (("k_lift", 2, d.omega[:, 1] * speed), ("k_side", 1, -d.omega[:, 2] * speed)):
-        inertial = lfilter([h], [1, -a], d.f[:, axis] + d.g_b[:, axis] + turn)[use]
-        shape = -d.f[:, axis] / speed
-        shape = (shape - lfilter([1 - a], [1, -a], shape))[use]
-        xy, xx, yy = shape @ inertial, shape @ shape, inertial @ inertial
-        corr = float(xy / np.sqrt(xx * yy)) if xx * yy > 0 else 0.0
-        out[name] = dict(k=float(np.sqrt(xx / yy)) if corr > 0 else float("nan"), corr=corr,
-                         low=float(xy / yy), high=float(xx / xy) if xy > 0 else float("inf"))
-    return out
+
+def fit_3d(logs, seed=SEED):
+    """(Params, BASIC Params fitted to the same data, calibration details, warnings). Needs GPS_velned."""
+    for log in logs:
+        if not np.isfinite(log.gps.velned).any():
+            raise ValueError(f"{log.path}: no GPS_velned columns. The 3D calibration needs the GPS velocity vector, "
+                             "record the flight with current firmware and the GPS blackbox field enabled")
+    flow = calibrate(logs)
+    lags = [n["lag"] for n in flow["nuisances"]]
+    air = [with_airspeed(log, flow, i) for i, log in enumerate(logs)]
+    basic = fit_basic(air, lags, seed)
+    speed = fit(air, replace(basic.params, variant="D1M1", k_lift=flow["k_lift"], alpha0=flow["alpha0"]),
+                ("gravity", "delay"), lags=lags, seed=seed)
+    warnings = [f"{k} ended on its fit bound" for k in speed.at_bound]
+    if flow["k_lift_rel_sd"] > 0.15 or not 0.03 < flow["k_lift"] < 5:
+        warnings.append("lift is weakly constrained: fly level at several speeds, tight turns and pull-ups")
+    if flow["alpha0_sd"] > 0.5:
+        warnings.append("zero-lift angle is weakly constrained: fly level at several speeds")
+    for log, (north, east) in zip(logs, flow["wind_ne"]):
+        if np.hypot(north, east) > MAX_CALM_WIND:
+            warnings.append(f"{log.path}: about {np.hypot(north, east):.1f} m/s of wind, repeat on a calmer day")
+    return speed.params, basic.params, dict(flow, loss=speed.loss, lags=lags), warnings
