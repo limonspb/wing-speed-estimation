@@ -4,6 +4,11 @@ Axes here are Betaflight's body axes: X forward, Y left, Z up. Inputs per loop:
   acc        accelerometer in g, X/Y/Z            (level at rest reads 0, 0, +1)
   roll,pitch attitude in decidegrees              (pitch > 0 is nose down)
   throttle   effective wing throttle 0..1         (calcWingThrottle())
+Settings (integers, as in the CLI, tpa_speed_type = BASIC_3D):
+  tpa_speed_basic_gravity   x 100
+  tpa_speed_basic_delay     ms
+  tpa_speed_basic_lift      k_lift x 1000, 1/m
+  tpa_speed_pitch_offset    zero-lift angle of attack, 0.1 deg, positive = air from below the nose
 No gyro. State: speed, velLeft, velUp. Reset (arming): all zero.
 """
 import math
@@ -24,8 +29,8 @@ class Airspeed3d:
         delay = F(cli["tpa_speed_basic_delay"] / 1000)
         self.twr = F(1) / (gravity * gravity)
         self.drag = F(1) / (F((2 / math.log(3)) ** 2) * self.twr * G * delay * delay)
-        self.lift = F(cli["tpa_speed_3d_lift"] / 1000)                              # 1/m
-        self.zero_lift_aoa = F(math.radians(cli["tpa_speed_3d_zero_lift_aoa"] / 10))
+        self.lift = F(cli["tpa_speed_basic_lift"] / 1000)                           # 1/m
+        self.zero_lift_aoa = F(math.radians(cli["tpa_speed_pitch_offset"] / 10))
         self.reset()
 
     def reset(self):

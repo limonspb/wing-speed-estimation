@@ -10,26 +10,34 @@ G = 9.80665
 VARIANTS = {"D0M0": (0, 0), "D1M0": (1, 0), "D1M1": (1, 1), "D1M2": (1, 2), "D2M0": (2, 0), "D2M1": (2, 1),
             "V1": (4, 0), "V2": (3, 0)}
 
-# field: (CLI name, CLI units per unit, min, max, True if the setting does not exist in Betaflight yet)
-CLI = {
-    "gravity": ("tpa_speed_basic_gravity", 100, 1, 65535, False),
-    "delay": ("tpa_speed_basic_delay", 1000, 1, 65535, False),
-    "pitch_offset": ("tpa_speed_pitch_offset", 10, -32768, 32767, False),
-    "k_lift": ("tpa_speed_3d_lift", 1000, 1, 65535, True),
-    "alpha0": ("tpa_speed_3d_zero_lift_aoa", 10, -450, 450, True),
+# field: (CLI units per unit, min, max)
+ENCODING = {"gravity": (100, 1, 65535), "delay": (1000, 1, 65535), "pitch_offset": (10, -32768, 32767),
+            "alpha0": (10, -450, 450), "k_lift": (1000, 1, 65535)}
+# tpa_speed_type: {CLI name: field}. tpa_speed_pitch_offset is shared by the two types and means something else
+# in each: the fitted 1D pitch offset in BASIC, the zero-lift angle of attack in BASIC_3D.
+SETTINGS = {
+    "BASIC": {"tpa_speed_basic_delay": "delay", "tpa_speed_basic_gravity": "gravity",
+              "tpa_speed_pitch_offset": "pitch_offset"},
+    "BASIC_3D": {"tpa_speed_basic_delay": "delay", "tpa_speed_basic_gravity": "gravity",
+                 "tpa_speed_pitch_offset": "alpha0", "tpa_speed_basic_lift": "k_lift"},
 }
 SIDE_RATIO = 10.0   # k_lift / k_side, shared by all aircraft
 
 
+def _encode(field, value):
+    scale, lo, hi = ENCODING[field]
+    return int(min(hi, max(lo, round(value * scale))))
+
+
 @dataclass(frozen=True)
 class Params:
-    # per aircraft, the existing BASIC settings
+    # per aircraft
     gravity: float = 0.5        # sqrt(1 / thrust-to-weight)
     delay: float = 1.0          # s
-    pitch_offset: float = 0.0   # deg, magnitude M0 only
-    # per aircraft, new
+    pitch_offset: float = 0.0   # deg, BASIC only (magnitude M0): tpa_speed_pitch_offset of the BASIC type
     k_lift: float = 0.4         # 1/m, CL_alpha * rho * S / (2 m)
-    alpha0: float = 0.0         # deg, body angle of attack at which the wing makes no lift
+    alpha0: float = 0.0         # deg, body angle of attack at which the wing makes no lift, positive with the air
+                                # from below the nose: tpa_speed_pitch_offset of the BASIC_3D type
     # shared constants
     k_side: float | None = None # 1/m, the same for side force; None is k_lift / SIDE_RATIO
     tau_x: float = 1.0          # s, inertial forward blend, studied variants only
@@ -52,37 +60,31 @@ class Params:
     def with_tau(self, tau):
         return replace(self, tau_x=tau, tau_y=tau, tau_z=tau)
 
+    @property
+    def speed_type(self):
+        """The tpa_speed_type these parameters are exported as."""
+        return "BASIC_3D" if VARIANTS[self.variant][0] in (1, 2) else "BASIC"
+
     def to_cli(self):
-        """{CLI name: integer}, clamped to the setting's range."""
-        return {name: int(min(hi, max(lo, round(getattr(self, f) * scale))))
-                for f, (name, scale, lo, hi, _) in CLI.items()}
+        """{CLI name: integer} for this speed type, clamped to the setting's range."""
+        return {name: _encode(f, getattr(self, f)) for name, f in SETTINGS[self.speed_type].items()}
 
     @classmethod
     def from_cli(cls, values, variant="D1M1", **shared):
-        return cls(variant=variant, **shared, **{f: values[name] / scale
-                                       for f, (name, scale, *_) in CLI.items() if name in values})
+        p = cls(variant=variant, **shared)
+        return replace(p, **{f: values[name] / ENCODING[f][0]
+                             for name, f in SETTINGS[p.speed_type].items() if name in values})
 
     def rounded(self):
         """The values the flight controller would really use after copying the CLI text."""
-        return replace(self, **{f: getattr(Params.from_cli(self.to_cli()), f) for f in CLI})
-
-    def used_fields(self):
-        direction, magnitude = VARIANTS[self.variant]
-        used = ["gravity", "delay"]
-        if magnitude == 0:
-            used += ["pitch_offset"]
-        if direction in (1, 2):
-            used += ["k_lift", "alpha0"]
-        return used
+        return replace(self, **{f: _encode(f, getattr(self, f)) / scale for f, (scale, *_) in ENCODING.items()})
 
     def cli_text(self):
-        values, used = self.to_cli(), self.used_fields()
-        old = [f"set {CLI[f][0]} = {values[CLI[f][0]]}" for f in used if not CLI[f][4]]
-        new = [f"# set {CLI[f][0]} = {values[CLI[f][0]]}" for f in used if CLI[f][4]]
-        text = ["# existing Betaflight settings"] + (["set tpa_speed_type = BASIC"] if not new else []) + old
-        if new:
-            text += ["", "# PROPOSED new settings, not in any firmware yet", *new]
-        return "\n".join(text) + "\n"
+        """A copyable settings block for this speed type."""
+        title = {"BASIC": "# --- BASIC (1D airspeed) settings ---",
+                 "BASIC_3D": "# --- BASIC_3D (3D airspeed) settings ---"}[self.speed_type]
+        lines = [f"set {name} = {value}" for name, value in self.to_cli().items()]
+        return "\n".join([title, f"set tpa_speed_type = {self.speed_type}", *lines]) + "\n"
 
     def to_json(self):
         return asdict(self)

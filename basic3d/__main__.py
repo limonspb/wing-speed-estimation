@@ -121,12 +121,16 @@ def finish(out, rows, heading):
 def save_fit(args, p, basic, lags, warnings, details, logs, t0):
     p, basic = p.rounded(), basic.rounded()
     write_json(os.path.join(args.out, "params.json"),
-               dict(params=p.to_json(), basic=basic.to_json(), cli=p.to_cli(), warnings=warnings, details=details,
+               dict(params=p.to_json(), basic=basic.to_json(), cli=p.to_cli(), cli_basic=basic.to_cli(), warnings=warnings, details=details,
                     seed=args.seed, train=args.train, gps_lag_s=dict(zip(args.train, lags)),
                     assumptions="calm day; GPS speed is 3D speed"))
+    text = p.cli_text()
+    if p.speed_type == "BASIC_3D":
+        text = ("# Two alternatives for the same aircraft: paste ONE whole block, never mix their lines.\n"
+                "# tpa_speed_pitch_offset means something different in each.\n\n" + basic.cli_text() + "\n" + text)
     with open(os.path.join(args.out, "cli.txt"), "w") as f:
-        f.write(p.cli_text())
-    print(p.cli_text())
+        f.write(text)
+    print(text)
     for w in warnings:
         print("WARNING:", w)
     print(f"fit took {time.time() - t0:.1f} s, GPS lag per log {np.round(lags, 3).tolist()} s (not exported)")

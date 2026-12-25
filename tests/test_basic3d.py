@@ -2,6 +2,7 @@ import json
 import math
 import os
 import sys
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -161,10 +162,14 @@ def test_parameter_round_trip():
     p = Params(gravity=0.673, delay=1.3894, pitch_offset=-6.24, k_lift=0.3127, alpha0=-9.43)
     r = p.rounded()
     assert r.rounded() == r and r.to_cli() == p.to_cli() and Params.from_json(r.to_json()) == r
-    assert Params.from_cli(r.to_cli()) == r and r.side == pytest.approx(0.0313)
-    assert p.to_cli()["tpa_speed_basic_gravity"] == 67 and p.to_cli()["tpa_speed_pitch_offset"] == -62
-    assert "# set tpa_speed_3d_lift = 313" in p.cli_text() and "\nset tpa_speed_basic_delay = 1389" in p.cli_text()
-    assert "pitch_offset" not in p.cli_text()       # D1M1 does not use it
+    assert Params.from_cli(r.to_cli()) == replace(r, pitch_offset=0.0) and r.side == pytest.approx(0.0313)
+    assert p.to_cli()["tpa_speed_basic_gravity"] == 67 and p.to_cli()["tpa_speed_pitch_offset"] == -94
+    assert p.cli_text().split("\n")[1:] == [
+        "set tpa_speed_type = BASIC_3D", "set tpa_speed_basic_delay = 1389", "set tpa_speed_basic_gravity = 67",
+        "set tpa_speed_pitch_offset = -94", "set tpa_speed_basic_lift = 313", ""]
+    basic = replace(p, variant="D0M0")
+    assert "set tpa_speed_type = BASIC\n" in basic.cli_text() and "basic_lift" not in basic.cli_text()
+    assert basic.to_cli()["tpa_speed_pitch_offset"] == -62
 
 
 COLUMNS = (["loopIteration", "time"] + [f"gyroADC[{i}]" for i in range(3)] + [f"accSmooth[{i}]" for i in range(3)]

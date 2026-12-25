@@ -10,9 +10,10 @@ throttle. No GPS, pitot, baro or compass in flight. GPS is used offline, to cali
   gives the sideways crossflow. No integration, so no drift.
 - **Speed** is the BASIC model with one change: gravity acts along the estimated direction of motion, not along the
   nose plus a pitch offset.
-- **Settings per aircraft: four.** BASIC's `tpa_speed_basic_gravity` and `tpa_speed_basic_delay` (refitted), plus two
-  new ones (names are proposals): `tpa_speed_3d_lift` = k_lift x 1000 [1/m] and `tpa_speed_3d_zero_lift_aoa` =
-  alpha0 x 10 [deg]. `tpa_speed_pitch_offset` is not used.
+- **Settings per aircraft: four values, one new firmware setting** (`tpa_speed_type = BASIC_3D`).
+  `tpa_speed_basic_gravity` and `tpa_speed_basic_delay` (refitted), the new `tpa_speed_basic_lift` = k_lift x 1000
+  [1/m], and `tpa_speed_pitch_offset`, reused as the zero-lift angle of attack = alpha0 x 10 [deg] (positive = air from
+  below the nose). Its BASIC value is a different fit: do not carry it over.
 - **Shared constants:** side ratio k_lift / k_side = 10, flow filter 0.1 s, V_MIN 5 m/s, crossflow limit 0.5 x speed.
 
 Why this one:
