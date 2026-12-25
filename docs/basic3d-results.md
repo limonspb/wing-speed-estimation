@@ -286,7 +286,8 @@ Mean over the 6 degraded cases, RMSE (m/s, deg):
 
 ## Firmware port
 The estimator is in Betaflight as `tpa_speed_type = BASIC_3D`: branch `wing-airspeed-3d` of `limonspb/betaflight`, one
-commit on upstream master 56eab2f. It adds one setting, `tpa_speed_basic_lift`. Debug mode TPA logs the sideways and
+commit on upstream master 56eab2f. The numbers below were measured on an earlier build of that commit; later clean-up
+was checked with simulator flights that are bit-identical to those. It adds one setting, `tpa_speed_basic_lift`. Debug mode TPA logs the sideways and
 vertical flow in debug 6 and 7 (0.1 m/s, body axes, left and up positive); debug 4 is the speed as before.
 
 The wing SITL built from that code flew four simulated flights with the settings fitted from a blackbox log
@@ -317,7 +318,9 @@ Firmware output against simulator truth, RMSE, m/s (airborne, without the first 
 - **Unit tests:** `test_pid_unittest` 25 of 25 pass, 3 of them new.
 - **Size on SPEEDYBEEF405WING:** text +768 bytes, bss +36 bytes, no warnings.
 - **Not tested:** real hardware, loop time on an MCU, the new MSP_WING field.
-- **PID profile version** goes from 13 to 14 because the stored profile grows: flashing resets stored PID profiles.
+- **Stored PID profiles:** in wing builds the stored profile grows by one field, so flashing resets the PID profiles
+  to defaults (save a `diff all` first). Builds without wing support are unchanged.
+- **Upstream rule:** a pull request needs a blackbox log from a real flight; simulated flights do not count.
 
 ## Known failure cases
 - **Near hover** (hang, slowflight, slow): the crossflow limit and V_MIN dominate; speed RMSE 2.3-3.0 m/s at speeds that go
