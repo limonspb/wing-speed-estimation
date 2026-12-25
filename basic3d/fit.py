@@ -5,7 +5,7 @@ import numpy as np
 from scipy.optimize import differential_evolution, minimize
 
 from .basic import replay_basic
-from .calibrate import calibrate, with_airspeed
+from .calibrate import calibrate, coverage_warnings, with_airspeed
 from .estimator import replay
 from .io import Imu
 from .params import Params
@@ -117,6 +117,7 @@ def fit_3d(logs, seed=SEED):
     speed = fit(air, replace(basic.params, variant="D1M1", k_lift=flow["k_lift"], alpha0=flow["alpha0"]),
                 ("gravity", "delay"), lags=lags, seed=seed)
     warnings = [f"{k} ended on its fit bound" for k in speed.at_bound]
+    warnings += coverage_warnings(flow["coverage"])
     if flow["k_lift_rel_sd"] > 0.15 or not 0.03 < flow["k_lift"] < 5:
         warnings.append("lift is weakly constrained: fly level at several speeds, tight turns and pull-ups")
     if flow["alpha0_sd"] > 0.5:

@@ -67,6 +67,8 @@ pitch error is as large as the angle to be measured.
 **What to fly:** calm day, about 2 minutes. Level legs at 3-4 throttle settings, turns both ways at several banks, a few
 pull-ups or loops, a climb and a dive. Different headings matter: calibrating on knife_clean alone
 (one heading) gave k_lift 0.20 instead of 0.35, on mix_clean alone 0.33 (separate `fit` runs, not part of the study).
+`fit` now warns about such a flight: turns of less than 240 degrees to either side and no pull-ups to 2 g (or an
+airspeed range under 10 m/s). This is a cautious proxy: levels_clean alone also triggers it, although its k_lift is good.
 
 ## Data and method
 - **Simulator:** bfsim twin wing with Betaflight SITL, 1 kHz lockstep, no wind, 32 scored cases. `degraded` adds

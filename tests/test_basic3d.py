@@ -276,6 +276,26 @@ def test_calibration_recovers_flow_constants_without_compass(tmp_path):
     assert np.sqrt(np.mean((air - truth)[:, 1:] ** 2)) < 0.4
 
 
+def test_coverage_warnings():
+    def velned(heading):
+        h = np.radians(heading)
+        return np.column_stack([20 * np.cos(h), 20 * np.sin(h), 0 * h])
+
+    speeds, level, pulls = np.linspace(15, 35, 100), np.ones(100), np.linspace(1, 3, 100)
+    straight = velned(np.full(100, 359.0))
+    circle = velned(np.linspace(0, 360, 100))
+    both = calibrate.coverage([circle, circle[::-1]], speeds, level)
+    assert (both["turn_right"], both["turn_left"]) == pytest.approx((360, 360))
+    assert not calibrate.coverage_warnings(both)
+    # one heading, or turns one way only, need pull-ups
+    for flight in (straight, circle):
+        warnings = calibrate.coverage_warnings(calibrate.coverage([flight], speeds, level))
+        assert len(warnings) == 1 and "full circles both ways" in warnings[0]
+        assert not calibrate.coverage_warnings(calibrate.coverage([flight], speeds, pulls))
+    narrow = calibrate.coverage([circle, circle[::-1]], np.full(100, 20.0), level)
+    assert "20 to 20 m/s" in calibrate.coverage_warnings(narrow)[0]
+
+
 def test_fit_basic_recovers_settings(tmp_path):
     log = io.load_log(write_csv(tmp_path / "a.csv"))
     runs = [fit.fit_basic([log]).params for _ in range(2)]

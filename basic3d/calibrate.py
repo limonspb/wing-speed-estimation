@@ -26,6 +26,10 @@ SMOOTH = 0.2            # s
 WIND_PRIOR = 0.3        # weak pull of the fitted wind to zero, m/s of residual per m/s
 MIN_HEADING_SPREAD = 0.2 # 0 = always the same heading, 1 = all headings equally
 BIAS_PRIOR = 0.02       # weak pull of the biases to zero, m/s of residual per m/s^2 or deg/s
+# What a calibration flight has to contain, chosen on the simulator flights (k_lift within 15 % of truth or not)
+MIN_TURN = 240.0        # deg of turning, to the right and to the left
+MIN_PULL = 2.0          # g, reached in 5 % of the flight; either this or the turns
+MIN_SPEED_RANGE = 10.0  # m/s between the 5th and 95th airspeed percentile
 
 
 @njit
@@ -137,6 +141,35 @@ def _heading_spread(track):
     return 1.0 - np.linalg.norm(forward.mean(0))
 
 
+def coverage(velned, airspeed, load):
+    """What the flights excite. velned: GPS velocity rows (n, 3) per flight; airspeed in m/s and load factor in g
+    of the samples of all flights together."""
+    right = left = 0.0
+    for v in velned:
+        moving = np.hypot(v[:, 0], v[:, 1]) > MIN_SPEED
+        step = np.diff(np.degrees(np.arctan2(v[:, 1], v[:, 0])))
+        step = ((step + 180) % 360 - 180)[moving[1:] & moving[:-1]]
+        right += step[step > 0].sum()
+        left -= step[step < 0].sum()
+    low, high = np.percentile(airspeed, [5, 95])
+    return dict(turn_right=float(right), turn_left=float(left), speed_low=float(low), speed_high=float(high),
+                load_high=float(np.percentile(load, 95)))
+
+
+def coverage_warnings(c):
+    """Pilot-facing warnings for a `coverage` result."""
+    out = []
+    # one heading alone is not fatal: pull-ups also determine the attitude and the lift
+    if min(c["turn_right"], c["turn_left"]) < MIN_TURN and c["load_high"] < MIN_PULL:
+        out.append(f"the flight covers only {c['turn_right']:.0f} degrees of right and {c['turn_left']:.0f} degrees "
+                   f"of left turns and has no real pull-ups ({c['load_high']:.1f} g), the lift value can be badly "
+                   "wrong: fly full circles both ways, level runs at several speeds and a few pull-ups")
+    if c["speed_high"] - c["speed_low"] < MIN_SPEED_RANGE:
+        out.append(f"the flight covers only {c['speed_low']:.0f} to {c['speed_high']:.0f} m/s: "
+                   "fly level runs from slow to fast")
+    return out
+
+
 def calibrate(logs, nuisances=None, wind=True):
     """k_lift, alpha0 and k_side from one or more flights together.
 
@@ -184,7 +217,8 @@ def calibrate(logs, nuisances=None, wind=True):
     return dict(k_lift=float(1 / x[0]), k_lift_rel_sd=float(rel[0]),
                 alpha0=float(np.degrees(x[1])), alpha0_sd=float(np.degrees(rel[1] * abs(x[1]))),
                 k_side=float(1 / x[2]), k_side_rel_sd=float(rel[2]), w_rms=rms(i), v_rms=rms(j),
-                samples=[len(i), len(j)], wind_ne=winds.reshape(-1, 2).tolist(),
+                samples=[len(i), len(j)],
+                coverage=coverage([log.gps.velned[gps_mask(log)] for log in logs], v, -f[:, 2] / G), wind_ne=winds.reshape(-1, 2).tolist(),
                 nuisances=[asdict(k) for k in nuisances])
 
 
