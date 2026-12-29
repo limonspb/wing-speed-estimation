@@ -46,7 +46,7 @@ MIN_HEADING_SECTORS = 6     # of 8 sectors of 45 degrees, flown at speed, needed
 WIND_PRIOR = 1.0            # weak pull of the wind to zero (two extra residual rows of this weight per m/s)
 MAX_WIND = 15.0             # m/s, the wind is clipped to this
 
-RANGE_PITCH_OFFSET = (-15.0, 15.0)  # degrees
+RANGE_PITCH_OFFSET = (-30.0, 30.0)  # degrees
 RANGE_DELAY = (0.1, 10.0)           # s
 RANGE_GRAVITY = (0.1, 10.0)         # percent / 100
 RANGE_THRUST = (0.5, 10.0)          # kg
