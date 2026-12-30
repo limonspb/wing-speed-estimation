@@ -13,8 +13,9 @@ LOG is a .bbl/.bfl (decoded with blackbox_decode, see --decoder) or a .csv (from
 Blackbox Explorer's CSV export). Needs debug_mode = TPA on the board: debug[1] roll, debug[2] pitch,
 debug[3] wing throttle (battery-compensated by the firmware), debug[4] the firmware's own estimate.
 
-The speed scored is the GPS 3D speed (GPS_velned, minus the wind) when the log has it; older logs without
-GPS_velned fall back to the 2D ground speed from GPS_speed and GPS_ground_course.
+The speed scored is the GPS 3D speed (GPS_velned, minus the wind) when the log has it, whatever
+gps_use_3d_speed is set to. Older logs without GPS_velned fall back to GPS_speed and GPS_ground_course;
+GPS_speed is then 3D speed only if the board had gps_use_3d_speed = ON, and 2D ground speed otherwise.
 
 For a good wind fit, fly some full circles or turns at steady throttle: a flight on only a few headings
 cannot tell wind apart from speed, and the wind is then left at zero.
@@ -59,6 +60,9 @@ RANGE_THRUST = (0.5, 10.0)          # kg
 RANGE_PROP_PITCH = (1.1, 7.0)       # inch
 RANGE_DRAG_K = (0.0001, 0.05)
 
+PARAM_NAMES = {"BASIC": ["pitch offset", "gravity", "delay"],
+               "ADVANCED": ["pitch offset", "thrust", "prop pitch", "drag_k"]}
+
 DEFAULT_DECODER = "~/blackbox-tools/obj/blackbox_decode"
 
 SPEED_UNITS = {"m/s": 1.0, "mps": 1.0, "cm/s": 0.01, "kph": 1 / 3.6, "km/h": 1 / 3.6, "mph": 0.44704, "": 0.01}
@@ -85,8 +89,9 @@ def flight_csvs(stem):
 
 def decode_log(path, out_dir, decoder):
     """Decodes a .bbl/.bfl into out_dir with --merge-gps; returns {flight number: CSV path}."""
-    os.makedirs(out_dir, exist_ok=True)
-    base = os.path.join(out_dir, os.path.basename(path))
+    work = os.path.join(out_dir, "decoded")   # never next to the user's own files
+    os.makedirs(work, exist_ok=True)
+    base = os.path.join(work, os.path.basename(path))
     stale = (not os.path.exists(base) or os.path.getsize(base) != os.path.getsize(path)
              or os.path.getmtime(base) < os.path.getmtime(path))
     stem = os.path.splitext(base)[0]
@@ -96,28 +101,42 @@ def decode_log(path, out_dir, decoder):
             os.remove(old)
     csvs = flight_csvs(stem)
     if not csvs:
-        native = shutil.which(os.path.expanduser(decoder)) or (os.path.isfile(os.path.expanduser(decoder))
-                                                               and os.path.expanduser(decoder))
+        expanded = os.path.expanduser(decoder)
+        native = (shutil.which(expanded) or (os.path.isfile(expanded) and expanded)
+                  or (decoder == DEFAULT_DECODER and shutil.which("blackbox_decode")))
         if native:
             cmd = [native, "--merge-gps", base]
         elif os.name == "nt":   # a Linux build of blackbox-tools inside WSL
             cmd = ["wsl.exe", "bash", "-lc", f"{decoder} --merge-gps {shlex.quote(to_wsl_path(base))}"]
         else:
             sys.exit(f"blackbox_decode not found at {decoder} (pass --decoder)")
-        run = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            run = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        except FileNotFoundError:
+            sys.exit(f"blackbox_decode not found at {decoder} and no WSL to run it in (pass --decoder)")
         csvs = flight_csvs(stem)
-        if not csvs:
-            sys.exit(f"blackbox_decode made no CSV:\n{run.stdout}\n{run.stderr}")
+        if run.returncode != 0 or not csvs:
+            for partial in csvs.values():   # a crash can leave a cut-off CSV: don't cache it
+                os.remove(partial)
+            sys.exit(f"blackbox_decode failed (exit {run.returncode}):\n{run.stdout}\n{run.stderr}")
     return csvs
 
 
-def read_header(path):
-    """Settings from a log's header: 'H name:value' lines of a .bbl/.bfl, or the '"name",value' lines
-    at the top of an Explorer CSV. For a file with several flights this is the first flight's header."""
+def read_header(path, flight=1):
+    """Settings from a log's header: the 'H name:value' lines of flight N in a .bbl/.bfl, or the
+    '"name",value' lines at the top of an Explorer CSV. A blackbox_decode CSV has none: {}."""
     header = {}
     with open(path, "rb") as f:
-        head = f.read(200_000).decode("latin-1")
-    for line in head.splitlines():
+        data = f.read()
+    marker = b"H Product:Blackbox flight data recorder"
+    if marker in data:
+        chunks = data.split(marker)[1:]   # one per flight, as blackbox_decode numbers them
+        if flight > len(chunks):
+            return header
+        data = marker + chunks[flight - 1][:200_000]
+    else:
+        data = data[:200_000]
+    for line in data.decode("latin-1").splitlines():
         m = re.match(r'^H ([^:]+):(.*)$', line) or re.match(r'^"([^"]+)",(.*)$', line)
         if m:
             header.setdefault(m.group(1).strip(), m.group(2).strip().strip('"'))
@@ -345,7 +364,11 @@ class Problem:
         t0 = time.time()
         res = differential_evolution(self.error, bounds, args=(model,), seed=1, tol=1e-7, polish=True)
         err, wind = self.fit(res.x, model)
-        return dict(params=res.x.tolist(), rms=math.sqrt(err), wind=wind.tolist(), seconds=time.time() - t0)
+        names = PARAM_NAMES[model]
+        at_limit = [names[i] for i, ((lo, hi), x) in enumerate(zip(bounds, res.x))
+                    if min(x - lo, hi - x) < 0.005 * (hi - lo)]
+        return dict(params=res.x.tolist(), rms=math.sqrt(err), wind=wind.tolist(), at_limit=at_limit,
+                    seconds=time.time() - t0)
 
 
 # ----------------------------------------------------------------------------------------------- output
@@ -434,10 +457,17 @@ def plane_values(args, header, settings):
     hdr_mass = from_header("tpa_speed_adv_mass", 0.001)
     hdr_kv = from_header("motor_kv", 1.0)
     hdr_volt = from_header("tpa_speed_max_voltage", 0.01)
-    pick = lambda cli, hdr, default: (cli, "command line") if cli else ((hdr, "log") if hdr else (default, "settings.py"))
+    def pick(cli, hdr, default):
+        if cli is not None:
+            return cli, "command line"
+        return (hdr, "log") if hdr else (default, "settings.py")
+
     mass = pick(args.mass, hdr_mass, settings.mass)
     kv = pick(args.kv, hdr_kv, settings.motor_kv)
-    volt = pick(args.cells * 4.2 if args.cells else None, hdr_volt, settings.max_voltage)
+    volt = pick(args.cells * 4.2 if args.cells is not None else None, hdr_volt, settings.max_voltage)
+    if hdr_volt == 0 and args.cells is None:
+        print(f"warning: the log has tpa_speed_max_voltage = 0 (no battery compensation of debug[3]); the "
+              f"model uses {volt[0]:.1f} V from settings.py, and the printed max voltage line should not be pasted")
     if args.cells and hdr_volt and abs(volt[0] - hdr_volt) > 0.05:
         print(f"warning: --cells {args.cells} gives {volt[0]:.1f} V, but the log was recorded with "
               f"tpa_speed_max_voltage {hdr_volt:.2f} V, which already scaled debug[3]. The fit will be off "
@@ -462,16 +492,21 @@ def main():
     ap.add_argument("--out", default="out")
     ap.add_argument("--show", action="store_true", help="open the plot window too")
     args = ap.parse_args()
+    for name in ("mass", "kv", "cells"):
+        if getattr(args, name) is not None and getattr(args, name) <= 0:
+            ap.error(f"--{name} must be above zero")
+    if args.flight is not None and args.flight < 1:
+        ap.error("--flight starts at 1")
 
     name = os.path.splitext(os.path.basename(args.log))[0]
     out_dir = os.path.join(args.out, name)
     if args.log.lower().endswith(".csv"):
-        if args.flight:
+        if args.flight is not None:
             sys.exit("--flight is for a .bbl/.bfl; a CSV holds one flight")
         csvs = {1: args.log}
     else:
         csvs = decode_log(args.log, out_dir, args.decoder)
-    if args.flight:
+    if args.flight is not None:
         if args.flight not in csvs:
             sys.exit(f"no flight {args.flight}; the log has flight(s) {', '.join(map(str, csvs))}")
         log = read_log(csvs[args.flight])
@@ -482,11 +517,17 @@ def main():
         logs = {n: lg for n, lg in ((n, read_log(p)) for n, p in csvs.items()) if lg is not None}
         if not logs:
             sys.exit("no flight in the log is long enough to use")
-    flight = args.flight or max(logs, key=lambda n: logs[n]["t"][-1])
+    flight = args.flight if args.flight is not None else max(logs, key=lambda n: logs[n]["t"][-1])
     log = logs[flight]
     print(f"{log['path']}: flight {flight}, {log['t'][-1]:.0f} s; {len(csvs)} flight(s) in the file")
 
-    header = read_header(args.log)
+    header = read_header(args.log, flight)
+    if not header:
+        print("no settings header (a blackbox_decode CSV has none): pass the .bbl/.bfl to use the board's values")
+    if header.get("debug_mode_name", "TPA") != "TPA":
+        sys.exit(f"the log was recorded with debug_mode = {header['debug_mode_name']}; it needs debug_mode = TPA")
+    if not np.any(np.nan_to_num(log["throttle"])):
+        sys.exit("debug[3] (wing throttle) is all zero: needs debug_mode = TPA and tpa_speed_type BASIC or ADVANCED")
     (mass, mass_src), (kv, kv_src), (max_voltage, volt_src) = plane_values(args, header, settings)
 
     rows, dt = thin(log, args.start, args.stop)
@@ -495,8 +536,15 @@ def main():
     if len(problem.pos) < 50:
         sys.exit("too few GPS samples at speed to fit (need GPS in the log and some flying)")
     if problem.vel is not None and not log["velocity_3d"]:
-        print("no GPS_velned in the log: scoring 2D ground speed from GPS_speed and course (climbs and dives "
-              "are scored a little low)")
+        if header.get("gps_use_3d_speed") == "1":
+            print("no GPS_velned in the log: scoring GPS_speed, which is 3D speed here (gps_use_3d_speed = ON); "
+                  "the wind is taken out along the GPS course")
+        elif header.get("gps_use_3d_speed") == "0":
+            print("no GPS_velned in the log: scoring 2D ground speed from GPS_speed (gps_use_3d_speed = OFF), "
+                  "so climbs and dives are scored a little low")
+        else:
+            print("no GPS_velned in the log: scoring GPS_speed, 2D ground speed unless the board had "
+                  "gps_use_3d_speed = ON (not in this log's header)")
     sectors = heading_sectors(problem.vel)
     if problem.vel is None:
         print("no GPS velocity or course in the log: the wind cannot be fitted")
@@ -514,6 +562,9 @@ def main():
             results[f"{model}/{tag}"] = r
             print(f"{model:8s} {'with wind   ' if wind else 'without wind'}: rms {r['rms']:.2f} m/s"
                   + (f", wind {wind_text(r['wind'])}" if wind else "") + f"  ({r['seconds']:.0f} s)")
+            if r["at_limit"]:
+                print(f"  warning: {', '.join(r['at_limit'])} at the edge of the search range: the log may not "
+                      f"suit this model (cut crashes and launches with --start/--stop)")
             if wind and math.hypot(*r["wind"]) > MAX_WIND - 0.01:
                 print(f"  warning: the wind hit the {MAX_WIND:.0f} m/s limit: this fit is not trustworthy")
     best = "wind" if "BASIC/wind" in results else "nowind"
