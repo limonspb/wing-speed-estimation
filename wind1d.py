@@ -7,11 +7,14 @@ parameters the best wind is solved directly, and the error is taken against |GPS
 
 Usage:
     python wind1d.py LOG [--flight N] [--start S] [--stop S] [--no-wind] [--show]
-                         [--mass KG] [--kv KV] [--cells N]
+                         [--mass KG] [--kv KV] [--cells N] [--decoder PATH] [--out DIR]
 
 LOG is a .bbl/.bfl (decoded with blackbox_decode, see --decoder) or a .csv (from blackbox_decode or from
 Blackbox Explorer's CSV export). Needs debug_mode = TPA on the board: debug[1] roll, debug[2] pitch,
 debug[3] wing throttle (battery-compensated by the firmware), debug[4] the firmware's own estimate.
+
+The speed scored is the GPS 3D speed (GPS_velned, minus the wind) when the log has it; older logs without
+GPS_velned fall back to the 2D ground speed from GPS_speed and GPS_ground_course.
 
 For a good wind fit, fly some full circles or turns at steady throttle: a flight on only a few headings
 cannot tell wind apart from speed, and the wind is then left at zero.
@@ -23,6 +26,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,20 +44,25 @@ except ImportError:  # same results, much slower
 G = 9.81
 DT_TARGET = 0.01            # s, the simulation step (rows are thinned to about this)
 MAX_DT = 0.2                # s, a longer gap between rows is held, not integrated
+MIN_ROWS = 100              # a decoded flight with fewer rows is skipped (an arming blip)
 MIN_GPS_SATS = 6
 MIN_FIT_SPEED = 3.0         # m/s, GPS samples slower than this (on the ground, hand launch) are not scored
 MIN_HEADING_SECTORS = 6     # of 8 sectors of 45 degrees, flown at speed, needed to fit the wind
-WIND_PRIOR = 1.0            # weak pull of the wind to zero (two extra residual rows of this weight per m/s)
-MAX_WIND = 15.0             # m/s, the wind is clipped to this
+WIND_PRIOR = 1.0            # keeps the wind solve well-posed; negligible against a flight's samples
+WIND_ITERATIONS = 20        # Gauss-Newton steps of the wind solve
+MAX_WIND = 15.0             # m/s, the wind speed is clipped to this
 
-RANGE_PITCH_OFFSET = (-30.0, 30.0)  # degrees
+RANGE_PITCH_OFFSET = (-30.0, 30.0)  # degrees (main_from_bbx.py uses settings.py's narrower range)
 RANGE_DELAY = (0.1, 10.0)           # s
 RANGE_GRAVITY = (0.1, 10.0)         # percent / 100
 RANGE_THRUST = (0.5, 10.0)          # kg
 RANGE_PROP_PITCH = (1.1, 7.0)       # inch
 RANGE_DRAG_K = (0.0001, 0.05)
 
-DEFAULT_DECODER = "~/blackbox-tools/obj/blackbox_decode"   # inside WSL
+DEFAULT_DECODER = "~/blackbox-tools/obj/blackbox_decode"
+
+SPEED_UNITS = {"m/s": 1.0, "mps": 1.0, "cm/s": 0.01, "kph": 1 / 3.6, "km/h": 1 / 3.6, "mph": 0.44704, "": 0.01}
+TIME_UNITS = {"us": 1e-6, "": 1e-6, "ms": 1e-3, "s": 1.0}
 
 
 # ----------------------------------------------------------------------------------------------- input
@@ -61,27 +70,60 @@ DEFAULT_DECODER = "~/blackbox-tools/obj/blackbox_decode"   # inside WSL
 def to_wsl_path(path):
     path = os.path.abspath(path)
     drive, rest = os.path.splitdrive(path)
+    if len(drive) != 2 or drive[1] != ":":
+        sys.exit(f"{path}: WSL can only reach files on a drive letter, not {drive}")
     return f"/mnt/{drive[0].lower()}{rest.replace(os.sep, '/')}"
 
 
+def flight_csvs(stem):
+    """The decoder's per-flight CSVs for stem, as {flight number: path}."""
+    found = {}
+    for p in glob.glob(glob.escape(stem) + ".[0-9][0-9].csv"):
+        found[int(p[-6:-4])] = p
+    return dict(sorted(found.items()))
+
+
 def decode_log(path, out_dir, decoder):
-    """Decodes a .bbl/.bfl into out_dir with --merge-gps; returns the per-flight CSV files."""
+    """Decodes a .bbl/.bfl into out_dir with --merge-gps; returns {flight number: CSV path}."""
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, os.path.basename(path))
-    if not os.path.exists(base) or os.path.getsize(base) != os.path.getsize(path):
-        shutil.copyfile(path, base)
+    stale = (not os.path.exists(base) or os.path.getsize(base) != os.path.getsize(path)
+             or os.path.getmtime(base) < os.path.getmtime(path))
     stem = os.path.splitext(base)[0]
-    csvs = sorted(glob.glob(stem + ".[0-9][0-9].csv"))
+    if stale:
+        shutil.copyfile(path, base)
+        for old in flight_csvs(stem).values():
+            os.remove(old)
+    csvs = flight_csvs(stem)
     if not csvs:
-        if os.name == "nt":
-            cmd = ["wsl.exe", "bash", "-lc", f"{decoder} --merge-gps '{to_wsl_path(base)}'"]
+        native = shutil.which(os.path.expanduser(decoder)) or (os.path.isfile(os.path.expanduser(decoder))
+                                                               and os.path.expanduser(decoder))
+        if native:
+            cmd = [native, "--merge-gps", base]
+        elif os.name == "nt":   # a Linux build of blackbox-tools inside WSL
+            cmd = ["wsl.exe", "bash", "-lc", f"{decoder} --merge-gps {shlex.quote(to_wsl_path(base))}"]
         else:
-            cmd = [os.path.expanduser(decoder), "--merge-gps", base]
+            sys.exit(f"blackbox_decode not found at {decoder} (pass --decoder)")
         run = subprocess.run(cmd, capture_output=True, text=True)
-        csvs = sorted(glob.glob(stem + ".[0-9][0-9].csv"))
+        csvs = flight_csvs(stem)
         if not csvs:
             sys.exit(f"blackbox_decode made no CSV:\n{run.stdout}\n{run.stderr}")
     return csvs
+
+
+def read_header(path):
+    """Settings from a log's header: 'H name:value' lines of a .bbl/.bfl, or the '"name",value' lines
+    at the top of an Explorer CSV. For a file with several flights this is the first flight's header."""
+    header = {}
+    with open(path, "rb") as f:
+        head = f.read(200_000).decode("latin-1")
+    for line in head.splitlines():
+        m = re.match(r'^H ([^:]+):(.*)$', line) or re.match(r'^"([^"]+)",(.*)$', line)
+        if m:
+            header.setdefault(m.group(1).strip(), m.group(2).strip().strip('"'))
+        elif "loopIteration" in line[:40]:
+            break
+    return header
 
 
 def _name_and_unit(header):
@@ -91,19 +133,29 @@ def _name_and_unit(header):
 
 
 def read_log(path):
-    """Columns needed, in SI units. Works for blackbox_decode CSVs (units in the header) and Explorer CSVs (raw)."""
-    with open(path, newline="") as f:
+    """Columns needed, in SI units, or None for a flight too short to use.
+    Works for blackbox_decode CSVs (units in the header) and Explorer CSVs (raw units)."""
+    with open(path, newline="", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
-    head = next(i for i, line in enumerate(lines) if "loopIteration" in line[:40])
+    head = next((i for i, line in enumerate(lines) if "loopIteration" in line[:40]), None)
+    if head is None:
+        sys.exit(f"{path}: no 'loopIteration' header row: not a blackbox CSV")
+    if len(lines) - head - 1 < MIN_ROWS:
+        return None
     names = [_name_and_unit(h) for h in next(csv.reader([lines[head]]))]
     index = {n: i for i, (n, _) in enumerate(names)}
     unit = {n: u for n, u in names}
-    wanted = ["time", "debug[1]", "debug[2]", "debug[3]", "debug[4]", "vbatLatest", "GPS_numSat", "GPS_speed",
+    wanted = ["time", "debug[1]", "debug[2]", "debug[3]", "debug[4]", "GPS_numSat", "GPS_speed",
               "GPS_ground_course", "GPS_velned[0]", "GPS_velned[1]", "GPS_velned[2]", "GPS_coord[0]", "GPS_coord[1]"]
     have = [w for w in wanted if w in index]
     for need in ("time", "debug[1]", "debug[2]", "debug[3]", "GPS_speed"):
         if need not in index:
             sys.exit(f"{path}: no column {need} (is debug_mode = TPA and GPS logged?)")
+    for name in ("GPS_speed", "GPS_velned[0]"):
+        if name in unit and unit[name] not in SPEED_UNITS:
+            sys.exit(f"{path}: unknown speed unit '{unit[name]}' in {name}")
+    if unit["time"] not in TIME_UNITS:
+        sys.exit(f"{path}: unknown time unit '{unit['time']}'")
     cols = [index[w] for w in have]
     data = np.full((len(lines) - head - 1, len(have)), np.nan)
     for r, row in enumerate(csv.reader(lines[head + 1:])):
@@ -115,35 +167,33 @@ def read_log(path):
                         data[r, c] = float(v)
                     except ValueError:
                         pass
+    data = data[np.isfinite(data[:, have.index("time")])]
+    if len(data) < MIN_ROWS:
+        return None
     col = {w: data[:, i] for i, w in enumerate(have)}
-
-    def scaled(name, raw_to_si, si_units):
-        x = col.get(name)
-        if x is None:
-            return None
-        return x if unit.get(name, "") in si_units else x * raw_to_si
 
     log = {"path": path}
     t = col["time"]
-    log["t"] = (t - t[0]) * (1.0 if unit["time"] == "s" else 1e-6)
+    log["t"] = (t - t[0]) * TIME_UNITS[unit["time"]]
     log["roll"] = np.radians(col["debug[1]"] / 10)
     log["pitch"] = np.radians(col["debug[2]"] / 10)
     log["throttle"] = col["debug[3]"] / 1000
     log["fw_speed"] = col["debug[4]"] / 10 if "debug[4]" in col else None
-    log["vbat"] = scaled("vbatLatest", 0.01, ("V",))
-    log["gps_speed"] = scaled("GPS_speed", 0.01, ("m/s",))
+    log["gps_speed"] = col["GPS_speed"] * SPEED_UNITS[unit["GPS_speed"]]
     course = col.get("GPS_ground_course")
     # blackbox_decode writes degrees, Explorer's CSV tenths of a degree: tell them apart by the values
     if course is not None:
         course = course / 10 if np.nanmax(np.abs(course), initial=0) > 360.5 else course
     log["gps_course"] = course
-    if "GPS_velned[0]" in col:
-        vel = np.column_stack([col[f"GPS_velned[{k}]"] for k in range(3)])
-        # cm/s or m/s: take the scale whose horizontal speed matches GPS_speed
-        ok = np.all(np.isfinite(vel), axis=1) & np.isfinite(log["gps_speed"]) & (log["gps_speed"] > 1)
-        if ok.any():
-            ratio = np.median(np.linalg.norm(vel[ok, :2], axis=1) / log["gps_speed"][ok])
-            vel = vel * 0.01 if ratio > 10 else vel
+    log["velocity_3d"] = "GPS_velned[0]" in col
+    if log["velocity_3d"]:
+        vel = np.column_stack([col[f"GPS_velned[{k}]"] for k in range(3)]) * SPEED_UNITS[unit["GPS_velned[0]"]]
+        if unit["GPS_velned[0]"] == "":
+            # raw: cm/s in current firmware; check against GPS_speed in case a build logs m/s
+            ok = np.all(np.isfinite(vel), axis=1) & np.isfinite(log["gps_speed"]) & (log["gps_speed"] > 1)
+            if ok.any():
+                ratio = np.median(np.linalg.norm(vel[ok, :2], axis=1) / log["gps_speed"][ok])
+                vel = vel * 100 if ratio < 0.1 else vel
         log["velned"] = vel
     elif course is not None:   # older firmware: horizontal velocity from speed and course
         c = np.radians(log["gps_course"])
@@ -165,18 +215,21 @@ def read_log(path):
 def thin(log, start, stop):
     """Rows about DT_TARGET apart inside [start, stop], with their dt (0 across gaps)."""
     t = log["t"]
-    step = max(1, int(round(DT_TARGET / max(np.median(np.diff(t)), 1e-6))))
+    step = max(1, int(round(DT_TARGET / max(np.nanmedian(np.diff(t)), 1e-6))))
     rows = np.arange(0, len(t), step)
     rows = rows[(t[rows] >= start) & (t[rows] <= stop)]
     ok = np.isfinite(log["roll"][rows]) & np.isfinite(log["pitch"][rows]) & np.isfinite(log["throttle"][rows])
     rows = rows[ok]
+    if not len(rows):
+        sys.exit(f"no usable rows between --start {start} and --stop {stop} (the flight is {t[-1]:.0f} s)")
     dt = np.diff(t[rows], prepend=t[rows[0]])
     dt[(dt > MAX_DT) | (dt < 0)] = 0.0
     return rows, dt
 
 
 def scoring_samples(log, rows):
-    """Fresh GPS samples inside the simulated rows: (position in rows, ground velocity n e d, gps speed)."""
+    """Fresh GPS samples inside the simulated rows: (position in rows, ground velocity n e d, gps speed,
+    time of each sample)."""
     t = log["t"]
     fresh = np.flatnonzero(log["fresh"])
     fresh = fresh[(fresh >= rows[0]) & (fresh <= rows[-1])]
@@ -231,18 +284,26 @@ def run_advanced(roll, pitch, thr, dt, pitch_offset_deg, thrust, prop_pitch, dra
     return out
 
 
-def fit_wind(v_model, vel, wind0):
-    """Constant horizontal wind making |vel - wind| closest to the model airspeed (a few Gauss-Newton steps)."""
-    w = np.array(wind0, float)
-    for _ in range(6):
+def clip_wind(w):
+    speed = math.hypot(w[0], w[1])
+    return w * (MAX_WIND / speed) if speed > MAX_WIND else w
+
+
+def fit_wind(v_model, vel):
+    """Constant horizontal wind making |vel - wind| closest to the model airspeed (Gauss-Newton from zero,
+    so the result depends only on v_model)."""
+    w = np.zeros(2)
+    for _ in range(WIND_ITERATIONS):
         air = vel - np.array([w[0], w[1], 0.0])
         norm = np.maximum(np.linalg.norm(air, axis=1), 0.1)
         r = norm - v_model
         jac = -air[:, :2] / norm[:, None]
         jtj = jac.T @ jac + WIND_PRIOR ** 2 * np.eye(2)
         step = np.linalg.solve(jtj, -(jac.T @ r + WIND_PRIOR ** 2 * w))
-        w = np.clip(w + step, -MAX_WIND, MAX_WIND)
-        if np.hypot(*step) < 1e-3:
+        new = clip_wind(w + step)
+        moved = math.hypot(*(new - w))
+        w = new
+        if moved < 1e-4:
             break
     return w
 
@@ -256,7 +317,6 @@ class Problem:
         self.pos, self.vel, self.gps_speed, self.gps_t = scoring_samples(log, rows)
         self.use_wind = use_wind and self.vel is not None
         self.mass, self.kv, self.max_voltage = mass, kv, max_voltage
-        self.wind = np.zeros(2)
 
     def simulate(self, model, p):
         if model == "BASIC":
@@ -264,40 +324,44 @@ class Problem:
         return run_advanced(self.roll, self.pitch, self.thr, self.dt, *p, self.mass, self.kv, self.max_voltage)
 
     def target(self, wind):
+        """The speed the model is scored against: GPS speed, minus the wind when it is fitted."""
         if self.vel is None:
             return self.gps_speed
-        if not self.use_wind:
-            return np.linalg.norm(self.vel, axis=1)
-        return np.linalg.norm(self.vel - np.array([wind[0], wind[1], 0.0]), axis=1)
+        w = wind if self.use_wind else (0.0, 0.0)
+        return np.linalg.norm(self.vel - np.array([w[0], w[1], 0.0]), axis=1)
+
+    def fit(self, p, model):
+        """(mean squared error, wind) for parameters p."""
+        v = self.simulate(model, p)[self.pos]
+        wind = fit_wind(v, self.vel) if self.use_wind else np.zeros(2)
+        return float(np.mean((v - self.target(wind)) ** 2)), wind
 
     def error(self, p, model):
-        v = self.simulate(model, p)[self.pos]
-        if self.use_wind:
-            self.wind = fit_wind(v, self.vel, self.wind)
-        return float(np.mean((v - self.target(self.wind)) ** 2))
+        return self.fit(p, model)[0]
 
     def solve(self, model):
         bounds = ([RANGE_PITCH_OFFSET, RANGE_GRAVITY, RANGE_DELAY] if model == "BASIC" else
                   [RANGE_PITCH_OFFSET, RANGE_THRUST, RANGE_PROP_PITCH, RANGE_DRAG_K])
-        self.wind = np.zeros(2)
         t0 = time.time()
         res = differential_evolution(self.error, bounds, args=(model,), seed=1, tol=1e-7, polish=True)
-        err = self.error(res.x, model)       # leaves self.wind at the best parameters' wind
-        return dict(params=res.x.tolist(), rms=math.sqrt(err), wind=self.wind.tolist(), seconds=time.time() - t0)
+        err, wind = self.fit(res.x, model)
+        return dict(params=res.x.tolist(), rms=math.sqrt(err), wind=wind.tolist(), seconds=time.time() - t0)
 
 
 # ----------------------------------------------------------------------------------------------- output
 
 def wind_text(w):
+    """Wind w is where the air moves (north, east); reported the usual way, as where it blows from."""
     speed = math.hypot(*w)
     blowing_from = math.degrees(math.atan2(-w[1], -w[0])) % 360
     return f"{speed:.1f} m/s ({speed * 3.6:.0f} km/h) from {blowing_from:.0f} deg"
 
 
-def cli_text(basic, adv, mass, kv):
+def cli_text(basic, adv, mass, kv, max_voltage):
     po_b, grav, delay = basic["params"]
     po_a, thrust, prop_pitch, drag_k = adv["params"]
     return "\n".join([
+        "# paste ONE of the two blocks into the CLI (the second would replace the first), then save",
         "#========================================",
         "set tpa_speed_type = BASIC",
         f"set tpa_speed_basic_delay = {round(delay * 1000)}",
@@ -310,6 +374,7 @@ def cli_text(basic, adv, mass, kv):
         f"set tpa_speed_adv_thrust = {round(thrust * 1000)}",
         f"set tpa_speed_adv_prop_pitch = {round(prop_pitch * 100)}",
         f"set motor_kv = {round(kv)}",
+        f"set tpa_speed_max_voltage = {round(max_voltage * 100)}",
         f"set tpa_speed_pitch_offset = {round(po_a * 10)}",
         "#========================================",
     ])
@@ -323,15 +388,14 @@ def plot(log, rows, problem, results, out_png, show):
     t = log["t"][rows]
     fig, (ax, ax2) = plt.subplots(2, 1, figsize=(13, 8), sharex=True, gridspec_kw={"height_ratios": [7, 3]})
     plt.subplots_adjust(hspace=0)
-    ax.plot(problem.gps_t, np.linalg.norm(problem.vel, axis=1) if problem.vel is not None else problem.gps_speed,
-            color="r", lw=0.8, alpha=0.6, label="GPS ground speed")
+    ground = np.linalg.norm(problem.vel, axis=1) if problem.vel is not None else problem.gps_speed
+    ax.plot(problem.gps_t, ground, color="r", lw=0.8, alpha=0.6, label="GPS speed")
     colors = {"BASIC": "g", "ADVANCED": "b"}
     for key, r in results.items():
         model, wind = key.split("/")
-        if wind == "wind":
-            air = problem.target(r["wind"])
-            if key.startswith("BASIC"):
-                ax.plot(problem.gps_t, air, color="k", lw=1.0, label=f"GPS airspeed (wind {wind_text(r['wind'])})")
+        if key == "BASIC/wind":
+            ax.plot(problem.gps_t, problem.target(r["wind"]), color="k", lw=1.0,
+                    label=f"GPS minus BASIC's wind ({wind_text(r['wind'])})")
         v = problem.simulate(model, r["params"])
         ax.plot(t, v, color=colors[model], lw=1.2 if wind == "wind" else 0.8, ls="-" if wind == "wind" else ":",
                 label=f"{model} {'with' if wind == 'wind' else 'without'} wind (rms {r['rms']:.2f} m/s)")
@@ -358,41 +422,81 @@ def plot(log, rows, problem, results, out_png, show):
 
 # ----------------------------------------------------------------------------------------------- main
 
+def plane_values(args, header, settings):
+    """mass (kg), motor kv and max voltage for ADVANCED: the command line, else the log's header,
+    else settings.py; with where each came from."""
+    def from_header(name, scale):
+        try:
+            return float(header[name]) * scale
+        except (KeyError, ValueError):
+            return None
+
+    hdr_mass = from_header("tpa_speed_adv_mass", 0.001)
+    hdr_kv = from_header("motor_kv", 1.0)
+    hdr_volt = from_header("tpa_speed_max_voltage", 0.01)
+    pick = lambda cli, hdr, default: (cli, "command line") if cli else ((hdr, "log") if hdr else (default, "settings.py"))
+    mass = pick(args.mass, hdr_mass, settings.mass)
+    kv = pick(args.kv, hdr_kv, settings.motor_kv)
+    volt = pick(args.cells * 4.2 if args.cells else None, hdr_volt, settings.max_voltage)
+    if args.cells and hdr_volt and abs(volt[0] - hdr_volt) > 0.05:
+        print(f"warning: --cells {args.cells} gives {volt[0]:.1f} V, but the log was recorded with "
+              f"tpa_speed_max_voltage {hdr_volt:.2f} V, which already scaled debug[3]. The fit will be off "
+              f"unless the board is set to {volt[0]:.1f} V too.")
+    return mass, kv, volt
+
+
 def main():
     import settings
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("log")
-    ap.add_argument("--flight", type=int, help="flight number in the log (default: the longest)")
+    ap.add_argument("--flight", type=int, help="flight number in a .bbl/.bfl (default: the longest)")
     ap.add_argument("--start", type=float, default=0.0, help="seconds from the flight's start")
     ap.add_argument("--stop", type=float, default=1e9)
     ap.add_argument("--no-wind", action="store_true", help="fit only without wind")
-    ap.add_argument("--mass", type=float, default=settings.mass, help="kg, for ADVANCED")
-    ap.add_argument("--kv", type=float, default=settings.motor_kv, help="for ADVANCED")
-    ap.add_argument("--cells", type=int, help="battery cells (max voltage = 4.2 V each), for ADVANCED")
-    ap.add_argument("--decoder", default=DEFAULT_DECODER)
+    ap.add_argument("--mass", type=float, help="kg, for ADVANCED (default: the log's tpa_speed_adv_mass)")
+    ap.add_argument("--kv", type=float, help="for ADVANCED (default: the log's motor_kv)")
+    ap.add_argument("--cells", type=int, help="battery cells, max voltage 4.2 V each, for ADVANCED "
+                                              "(default: the log's tpa_speed_max_voltage)")
+    ap.add_argument("--decoder", default=DEFAULT_DECODER,
+                    help="blackbox_decode; on Windows, if it isn't found it is run inside WSL")
     ap.add_argument("--out", default="out")
     ap.add_argument("--show", action="store_true", help="open the plot window too")
     args = ap.parse_args()
-    max_voltage = args.cells * 4.2 if args.cells else settings.max_voltage
 
     name = os.path.splitext(os.path.basename(args.log))[0]
     out_dir = os.path.join(args.out, name)
     if args.log.lower().endswith(".csv"):
-        csvs = [args.log]
+        if args.flight:
+            sys.exit("--flight is for a .bbl/.bfl; a CSV holds one flight")
+        csvs = {1: args.log}
     else:
         csvs = decode_log(args.log, out_dir, args.decoder)
-    logs = [read_log(c) for c in csvs]
     if args.flight:
-        log = logs[args.flight - 1]
+        if args.flight not in csvs:
+            sys.exit(f"no flight {args.flight}; the log has flight(s) {', '.join(map(str, csvs))}")
+        log = read_log(csvs[args.flight])
+        if log is None:
+            sys.exit(f"flight {args.flight} is too short to use")
+        logs = {args.flight: log}
     else:
-        log = max(logs, key=lambda l: l["t"][-1] if len(l["t"]) else 0)
-    print(f"{log['path']}: {log['t'][-1]:.0f} s, {len(logs)} flight(s) in the file")
+        logs = {n: lg for n, lg in ((n, read_log(p)) for n, p in csvs.items()) if lg is not None}
+        if not logs:
+            sys.exit("no flight in the log is long enough to use")
+    flight = args.flight or max(logs, key=lambda n: logs[n]["t"][-1])
+    log = logs[flight]
+    print(f"{log['path']}: flight {flight}, {log['t'][-1]:.0f} s; {len(csvs)} flight(s) in the file")
+
+    header = read_header(args.log)
+    (mass, mass_src), (kv, kv_src), (max_voltage, volt_src) = plane_values(args, header, settings)
 
     rows, dt = thin(log, args.start, args.stop)
-    problem = Problem(log, rows, dt, not args.no_wind, args.mass, args.kv, max_voltage)
+    problem = Problem(log, rows, dt, not args.no_wind, mass, kv, max_voltage)
     print(f"{len(rows)} simulated rows, {len(problem.pos)} GPS samples scored")
     if len(problem.pos) < 50:
         sys.exit("too few GPS samples at speed to fit (need GPS in the log and some flying)")
+    if problem.vel is not None and not log["velocity_3d"]:
+        print("no GPS_velned in the log: scoring 2D ground speed from GPS_speed and course (climbs and dives "
+              "are scored a little low)")
     sectors = heading_sectors(problem.vel)
     if problem.vel is None:
         print("no GPS velocity or course in the log: the wind cannot be fitted")
@@ -410,27 +514,29 @@ def main():
             results[f"{model}/{tag}"] = r
             print(f"{model:8s} {'with wind   ' if wind else 'without wind'}: rms {r['rms']:.2f} m/s"
                   + (f", wind {wind_text(r['wind'])}" if wind else "") + f"  ({r['seconds']:.0f} s)")
+            if wind and math.hypot(*r["wind"]) > MAX_WIND - 0.01:
+                print(f"  warning: the wind hit the {MAX_WIND:.0f} m/s limit: this fit is not trustworthy")
     best = "wind" if "BASIC/wind" in results else "nowind"
+    problem.use_wind = best == "wind"
     if log["fw_speed"] is not None and np.any(np.isfinite(log["fw_speed"])):
-        problem.use_wind = best == "wind"
         fw = log["fw_speed"][rows][problem.pos]
         target = problem.target(results[f"BASIC/{best}"]["wind"])
         ok = np.isfinite(fw)
         if ok.any():
             print(f"firmware's own estimate in this log (debug[4]): rms {math.sqrt(np.mean((fw[ok] - target[ok]) ** 2)):.2f} m/s")
 
-    text = cli_text(results[f"BASIC/{best}"], results[f"ADVANCED/{best}"], args.mass, args.kv)
-    print(("\nSettings fitted " + ("with wind compensation:" if best == "wind" else "without wind:")))
+    text = cli_text(results[f"BASIC/{best}"], results[f"ADVANCED/{best}"], mass, kv, max_voltage)
+    print("\nSettings fitted " + ("with wind compensation:" if best == "wind" else "without wind:"))
     print(text)
-    print(f"(ADVANCED assumes mass {args.mass} kg, motor_kv {args.kv:.0f}, max voltage {max_voltage:.1f} V; "
-          f"pass --mass/--kv/--cells for this plane)")
+    print(f"(ADVANCED assumes mass {mass:g} kg from {mass_src}, motor_kv {kv:.0f} from {kv_src}, "
+          f"max voltage {max_voltage:.2f} V from {volt_src}; pass --mass/--kv/--cells to change them)")
 
     os.makedirs(out_dir, exist_ok=True)
     png = os.path.join(out_dir, f"{name}_wind1d.png")
-    problem.use_wind = best == "wind"
     plot(log, rows, problem, results, png, args.show)
     with open(os.path.join(out_dir, f"{name}_wind1d.json"), "w") as f:
-        json.dump(dict(log=log["path"], sectors=sectors, results=results, cli=text), f, indent=1)
+        json.dump(dict(log=log["path"], flight=flight, start=args.start, stop=args.stop, sectors=sectors,
+                       mass=mass, motor_kv=kv, max_voltage=max_voltage, results=results, cli=text), f, indent=1)
     with open(os.path.join(out_dir, f"{name}_wind1d_cli.txt"), "w") as f:
         f.write(text + "\n")
     print(f"plot: {png}")
